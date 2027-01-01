@@ -2,7 +2,7 @@ import type { RequestHandler } from 'express'
 import { z } from 'zod'
 import { intake, pipeline, revenueLower, ranges, roles } from '../shared/forms'
 import { classify } from '../services/pricingEngine'
-import { digest, fail, id } from '../middleware/security'
+import { digest, fail, id, token } from '../middleware/security'
 import {
   Role,
   Lead,
@@ -18,6 +18,7 @@ import {
   current,
 } from '../models/index'
 import { mail } from '../services/mail'
+import { mailSettings } from '../services/resend'
 export const submitDiscovery: RequestHandler = async (req, res) => {
   const answers: any = intake.parse(req.body)
   const { company, email, name, phone, title, employees, users, locations, revenue } = answers
@@ -89,7 +90,20 @@ export const overview: RequestHandler = async (req, res) => {
     .date()
     .optional()
     .parse(req.query.until || undefined)
+  const stage = z
+    .enum([...pipeline, 'Pipeline'])
+    .optional()
+    .parse(req.query.stage || undefined)
+  const query = z.string().trim().max(160).default('').parse(req.query.q)
+  const org = id.optional().parse(req.query.org || undefined)
+  const search = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
   const filter = {
+    ...(org ? { org } : {}),
+    ...(stage ? { stage: stage === 'Pipeline' ? { $in: pipeline.slice(4, 11) } : stage } : {}),
+    ...(query
+      ? { $or: ['company', 'name', 'email', 'tags'].map((key) => ({ [key]: search })) }
+      : {}),
+    ...(req.query.discovery === '1' ? { createdBy: 'intake' } : {}),
     archived: { $ne: true },
     createdAt: {
       $gte: since ? new Date(since) : new Date(0),
@@ -97,9 +111,9 @@ export const overview: RequestHandler = async (req, res) => {
     },
   }
   const page = z.coerce.number().int().min(1).max(10000).default(1).parse(req.query.page)
-  const [leads, organizations, contacts, users, metrics] = await Promise.all([
+  const [leads, organizations, contacts, users, metrics, followUps] = await Promise.all([
     Lead.find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * 100)
       .limit(100)
       .select('-fingerprint'),
@@ -114,20 +128,114 @@ export const overview: RequestHandler = async (req, res) => {
       { $match: filter },
       { $group: { _id: '$stage', total: { $sum: 1 }, value: { $sum: '$value' } } },
     ]),
+    Lead.find({
+      archived: { $ne: true },
+      stage: { $nin: ['Lost', 'Won', 'Disqualified'] },
+      followUp: { $gt: '' },
+    })
+      .select('company followUp stage name org')
+      .sort({ followUp: 1 })
+      .limit(10),
   ])
-  res.json({ leads, organizations, contacts, users, metrics })
+  res.json({
+    leads,
+    organizations,
+    contacts,
+    users,
+    metrics,
+    followUps,
+    ...(res.locals.user.role === 'admin' ? { mailMode: mailSettings(process.env).mode } : {}),
+  })
+}
+const contactFields = z.object({
+  name: z.string().trim().min(1).max(160),
+  email: z.string().trim().toLowerCase().pipe(z.email().max(254)),
+  phone: z.string().trim().max(64).default(''),
+  title: z.string().trim().max(160).default(''),
+})
+export const saveContact: RequestHandler = async (req, res) => {
+  const fields = contactFields.parse(req.body)
+  const org = id.parse(req.body.org)
+  await Organization.findOne({ _id: org, archived: { $ne: true } }).orFail()
+  const key = id.optional().parse(req.params.id)
+  const by = res.locals.user.id
+  if (await Contact.exists({ org, email: fields.email, ...(key ? { _id: { $ne: key } } : {}) }))
+    fail(422, 'This organization already has a contact with that email.')
+  const contact = key
+    ? await Contact.findOneAndUpdate(
+        { _id: key, org },
+        { ...fields, updatedBy: by },
+        { returnDocument: 'after' },
+      ).orFail()
+    : await Contact.create({ ...fields, org, createdBy: by })
+  await audit(by, key ? 'Contact updated' : 'Contact added', contact.id, fields.name)
+  res.json(contact)
+}
+
+// Manual leads are private CRM entries. Only the public intake sends discovery mail.
+export const createLead: RequestHandler = async (req, res) => {
+  const input = contactFields
+    .extend({
+      org: id.optional(),
+      company: z.string().trim().min(1).max(160).optional(),
+      followUp: z.union([z.iso.date(), z.literal('')]).default(''),
+      value: z.number().min(0).max(1e9).multipleOf(0.01).default(0),
+      stage: z.enum(pipeline).default('New'),
+      note: z.string().trim().max(4000).default(''),
+    })
+    .parse(req.body)
+  if (!input.org && !input.company) fail(400, 'Choose or name an organization')
+  const by = res.locals.user.id
+  const org = input.org
+    ? await Organization.findOne({ _id: input.org, archived: { $ne: true } }).orFail()
+    : await Organization.create({ name: input.company, createdBy: by })
+  const { name, email, stage, value, followUp, note } = input
+  const lead = new Lead({
+    org: org.id,
+    company: org.name,
+    name,
+    email,
+    stage,
+    value,
+    followUp,
+    fingerprint: token(),
+    assigned: by,
+    createdBy: by,
+    history: [{ stage, at: new Date(), by }],
+  })
+  let addedContact
+  try {
+    const result = await Contact.updateOne(
+      { org: org.id, email },
+      { $setOnInsert: { ...contactFields.parse(input), org: org.id, createdBy: by } },
+      { upsert: true },
+    )
+    addedContact = result.upsertedId
+    await lead.save()
+    if (note)
+      await Activity.create({ lead: lead.id, org: org.id, body: note, kind: 'Note', createdBy: by })
+    await audit(by, 'Lead added', lead.id, org.name)
+  } catch (error) {
+    await Activity.deleteMany({ lead: lead.id })
+    await Lead.deleteOne({ _id: lead.id })
+    if (addedContact) await Contact.deleteOne({ _id: addedContact })
+    if (!input.org) await Organization.deleteOne({ _id: org.id })
+    throw error
+  }
+  res.status(201).json({ id: lead.id, org: org.id })
 }
 export const createOrganization: RequestHandler = async (req, res) => {
   const org = await Organization.create({
     name: z.string().trim().min(1).max(160).parse(req.body.name),
     createdBy: res.locals.user.id,
   })
-  await audit(res.locals.user.id, 'Organization created', org.id)
+  await audit(res.locals.user.id, 'Organization created', org.id, org.name)
   res.json(org)
 }
 export const leadDetails: RequestHandler = async (req, res) => {
   const lead = id.parse(req.params.id)
   res.json({
+    lead: await Lead.findById(lead).select('-fingerprint').orFail(),
     discovery: await Discovery.findOne({ lead }),
     activity: await Activity.find({ lead }).sort({ createdAt: -1 }),
     email: await Notification.find({ lead }).sort({ createdAt: -1 }),

@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "concurrently -k \"npm run db:local\" \"npm run dev:api\"",
+    "dev": "concurrently --kill-others-on-fail \"npm run db:local\" \"npm run dev:api\"",
     "dev:api": "tsx watch server.ts",
     "start": "tsx server.ts",
     "db:local": "tsx scripts/db.ts",

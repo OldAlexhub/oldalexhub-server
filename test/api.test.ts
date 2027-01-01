@@ -11,6 +11,7 @@ import { Scenario, Proposal } from '../models/pricing'
 import { digest, token } from '../middleware/security'
 import { sample } from '../shared/comparison'
 import { syncAdministrator } from '../services/administrator'
+import { Secret, TOTP } from 'otpauth'
 let db: MongoMemoryServer
 const admin = request.agent(app),
   client = request.agent(app)
@@ -254,6 +255,20 @@ it('syncs the environment administrator and revokes sessions on password changes
     syncAdministrator({ ...env, NODE_ENV: 'production', ADMIN_PASSWORD: 'short' }),
   ).rejects.toThrow('14 characters')
 }, 15000)
+it('only requests a code for enrolled accounts and waits to create a session', async () => {
+  const agent = request.agent(app)
+  const key = new Secret()
+  const email = 'enrolled@example.test'
+  await User.create({ email, password: await hashPassword(secret), role: 'admin', mfa: key.base32 })
+  const start = await agent.post('/api/auth/login').send({ email, secret }).expect(200)
+  expect(start.body.challenge).toBe(true)
+  await agent.get('/api/me').expect(401)
+  await agent
+    .post('/api/auth/login')
+    .send({ email, secret, code: new TOTP({ secret: key }).generate() })
+    .expect(200)
+  await agent.get('/api/me').expect(200)
+})
 it('revokes sessions', async () => {
   await admin.post('/api/auth/logout').set('x-csrf-token', csrf).send({}).expect(200)
   await admin.get('/api/me').expect(401)

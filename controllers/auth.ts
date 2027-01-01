@@ -32,17 +32,23 @@ export const login: RequestHandler = async (req, res) => {
     : { email }
   const user = await User.findOne({ ...identity, disabled: { $ne: true } })
   const actual = await hashPassword(secret, user?.password?.split(':')[0])
+  if (!user?.password || !timingSafeEqual(Buffer.from(actual), Buffer.from(user.password))) {
+    await audit(user?.id || 'unknown', 'Login failed', 'authentication')
+    fail(401, 'Invalid username or password')
+  }
+  if (user.mfa && !code) {
+    res.json({ challenge: true })
+    return
+  }
   if (
-    !user?.password ||
-    !timingSafeEqual(Buffer.from(actual), Buffer.from(user.password)) ||
-    (user.mfa &&
-      new TOTP({ secret: Secret.fromBase32(user.mfa) }).validate({
-        token: code || '',
-        window: 1,
-      }) === null)
+    user.mfa &&
+    new TOTP({ secret: Secret.fromBase32(user.mfa) }).validate({
+      token: code!,
+      window: 1,
+    }) === null
   ) {
     await audit(user?.id || 'unknown', 'Login failed', 'authentication')
-    fail(401, 'Invalid credentials or verification code')
+    fail(401, 'Invalid verification code')
   }
   if (req.cookies[cookie]) await Session.deleteOne({ token: digest(req.cookies[cookie]) })
   const value = token(),

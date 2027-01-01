@@ -4,7 +4,7 @@ Use the same origin with base path `/api`. JSON requests require Content-Type ap
 
 ## Session
 
-POST `/auth/login` with email, secret and optional code. Keep the HTTP-only session cookie. GET `/me` returns identity, role, organization and csrf. Include the latter as X-CSRF-Token on authenticated writes. POST `/auth/logout` with an empty object revokes this session. POST `/auth/forgot` with email generates a one-use 30-minute token for an existing account. POST `/auth/reset` with key and secret invalidates existing sessions. Browser origins must match SITE_URL.
+POST `/auth/login` with username (or email) and secret. Only accounts enrolled in two-factor authentication receive a challenge response. For those accounts repeat the login with the verification code in `code` to finish sign-in. Keep the HTTP-only session cookie. GET `/me` returns identity, role, organization and csrf. Include the latter as X-CSRF-Token on authenticated writes. POST `/auth/logout` with an empty object revokes this session. POST `/auth/forgot` with email generates a one-use 30-minute token for an existing account. POST `/auth/reset` with key and secret invalidates existing sessions. Browser origins must match SITE_URL.
 
 ## Public
 
@@ -19,9 +19,11 @@ Use the `/admin` prefix for this section.
 
 | Method and path | Purpose |
 | --- | --- |
-| GET /overview | Leads, organizations, contacts, users and counts. Optional since, until and page. Dates are UTC YYYY-MM-DD |
-| GET /metrics | Operational aggregates and project comparisons. Optional since and until |
+| GET /overview | Leads, organizations, contacts, users, follow-ups and counts. Optional since, until, page, stage, q, org and discovery=1. Dates are UTC YYYY-MM-DD |
+| GET /metrics | Operational aggregates, pending tasks and project comparisons. Optional since and until |
 | POST /organizations | Create from name |
+| POST /contacts or PATCH /contacts/:id | Save name, email, phone and title for an existing org |
+| POST /leads | Record an internal lead with name, email and either org or company. Accepts phone, title, value, stage, followUp and note. No email is sent |
 | GET or PATCH /leads/:id | Read discovery and activity or update stage, value, assigned, followUp, tags, kind and note |
 | GET or POST /records/:type | List by org and page or save a record. Include id and revision on edits. See shared operations schema |
 | POST /records/:type/:id/archive | Administrator archival |

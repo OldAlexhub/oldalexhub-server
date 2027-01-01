@@ -100,6 +100,7 @@ export const metrics: RequestHandler = async (req, res) => {
     Object.entries(records).map(async ([type, m]) => {
       all[type] = (await m.find({ ...dates, archived: false })).map((r) => ({
         id: r.id,
+        org: r.org,
         name: r.name,
         ...r.fields,
       }))
@@ -149,6 +150,43 @@ export const metrics: RequestHandler = async (req, res) => {
   const balances = await Promise.all(invoices.map(paymentStatus))
   res.json({
     projects,
+    tasks: [
+      ...invoices.flatMap((invoice, i) =>
+        balances[i].balance > 0
+          ? [
+              {
+                tab: 'Invoices',
+                name: invoice.name,
+                org: invoice.org,
+                id: invoice.id,
+                date: invoice.fields.due,
+                balance: balances[i].balance,
+              },
+            ]
+          : [],
+      ),
+      ...all['Support Tickets']
+        .filter((r) => r.status !== 'Resolved')
+        .map((r) => ({
+          tab: 'Support Tickets',
+          name: r.name,
+          org: r.org,
+          id: r.id,
+          status: r.status,
+        })),
+      ...all.Milestones.filter((r) => r.status !== 'Complete' && r.due).map((r) => ({
+        tab: 'Milestones',
+        name: r.name,
+        org: r.org,
+        id: r.id,
+        date: r.due,
+      })),
+      ...(res.locals.user.role === 'admin'
+        ? proposals
+            .filter((p) => ['Draft', 'Internal review', 'Approved'].includes(p.status))
+            .map((p) => ({ tab: 'Proposals', name: p.number, org: p.org, status: p.status }))
+        : []),
+    ],
     stats: {
       'Active opportunities': all.Opportunities.filter((r) => r.stage === 'Open').length,
       'Proposals outstanding': proposals.filter(

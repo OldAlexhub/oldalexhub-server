@@ -9,7 +9,13 @@ npm ci
 npm run dev
 ```
 
-The development command starts the API on http://127.0.0.1:4000 and a persistent local MongoDB process on port 27018. The first start downloads the MongoDB binary. If needed, run `npm run db:local` first, wait for the download to finish, then stop it before starting both services. For an existing MongoDB set MONGODB_URI in .env and use `npm run dev:api`.
+The development command starts the API on http://127.0.0.1:4000. Without a configured connection it also starts a persistent local MongoDB on port 27018. The first local start downloads the MongoDB binary.
+
+## Nexus MongoDB
+
+Set `MONGO_URL` (or `MONGODB_URI`) in server/.env to the full application connection string supplied by Nexus. Include the application database and any authentication and replica parameters. For example, `mongodb://host1:27017,host2:27017,host3:27017/oah?replicaSet=rs0&authSource=admin&tls=true` illustrates the format only. Use the actual credentials and reachable member names provided by Nexus. If supplied separately, set `MONGODB_REPLICA_SET` for the set name or `MONGODB_TLS_CA_FILE` for the private CA certificate path.
+
+Restart the server after changing the URI. Both dev and start use the configured service. The API checks for a writable primary before initializing the application. Connection failure stops startup. Switching databases does not copy local records. Never put the URI in the React environment.
 
 The API loads .env from this directory. Copy .env.example only on a fresh setup. Keep private settings out of version control. Test readiness at /api/health. The API initializes indexes, roles and the first pricing policy on startup.
 

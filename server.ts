@@ -3,11 +3,8 @@ import { initialize } from './models/index'
 import { app } from './app'
 import { mailSettings } from './services/resend'
 import { syncAdministrator } from './services/administrator'
-if (
-  process.env.NODE_ENV === 'production' &&
-  (!process.env.SITE_URL?.startsWith('https://') || !process.env.MONGODB_URI)
-)
-  throw Error('Configure HTTPS and MongoDB first')
+if (process.env.NODE_ENV === 'production' && !process.env.SITE_URL?.startsWith('https://'))
+  throw Error('Configure HTTPS first')
 mailSettings(process.env)
 await connect()
 await initialize()
