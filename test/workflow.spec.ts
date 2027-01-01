@@ -69,6 +69,12 @@ test('discovery, admin pricing, client support and logout in an isolated databas
     await expect(page.getByText('$150.00', { exact: true })).toBeVisible()
     await page.reload()
     await expect(page.getByText('$150.00', { exact: true })).toBeVisible()
+    await page
+      .locator('.rail summary')
+      .filter({ hasText: 'Customers' })
+      .evaluate((el) => {
+        ;(el.parentElement as HTMLDetailsElement).open = true
+      })
     await click('Contacts')
     await click('Edit contact')
     await fill('Job title', 'Director')
@@ -77,6 +83,7 @@ test('discovery, admin pricing, client support and logout in an isolated databas
     await click('Sign out')
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
     await page.goto('/start')
+    await page.locator('select[name=eligibility]').selectOption('None of the above')
     await page.getByLabel('Company name').fill('Local business')
     await page.getByLabel('Industry').fill('Retail')
     await page.getByLabel('Company size').fill('8')
@@ -146,21 +153,52 @@ test('discovery, admin pricing, client support and logout in an isolated databas
     await expect(page.getByRole('combobox', { name: 'Scenario', exact: true })).toHaveValue(
       /^[a-f0-9]{24}$/,
     )
-    await page.locator('summary').filter({ hasText: 'Administration' }).click()
+    await page.locator('summary').filter({ hasText: 'Settings' }).click()
     await click('Pricing policies')
     await fill('Development margin (%)', '42')
+    await click('Preview and check readiness')
+    await expect(page.getByText(/items to review/)).toBeVisible()
+    await expect(page.getByText(/Customer preview · Small/)).toBeVisible()
     await click('Save as draft')
+    await expect(page.getByText(/Publication blocked/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Approve and publish' })).toHaveCount(0)
     await expect(page.getByText(/v2 · Draft/)).toBeVisible()
     await click('Sign out')
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
     await login('client')
-    await click('Discovery')
+    await click('Documents')
+    await page.locator('summary').filter({ hasText: 'Discovery' }).click()
     await expect(page.getByText('Duplicate entry')).toBeVisible()
-    await click('Support Tickets')
+    await click('Messages')
     await page.getByLabel('Subject').fill('Need a report')
     await page.getByLabel('Details').fill('Monthly invoices')
     await click('Submit request')
     await expect(page.getByText('Need a report')).toBeVisible()
+    // This policy exists only in the isolated MongoDB created by this test.
+    const { Config } = await import('../models/index')
+    const { reviewed } = await import('./pricingFixture')
+    await Config.create({
+      version: 3,
+      state: 'Published',
+      policy: reviewed(),
+      effective: new Date(),
+      createdBy: 'test',
+    })
+    await page.goto('/pricing')
+    await expect(page.locator('.priceSummary')).toContainText('Policy v3')
+    const response = page.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/public/pricing/estimate') &&
+        r.request().postDataJSON().investment === 20000,
+    )
+    await fill('Development investment ($)', '20000')
+    const estimate = await (await response).json()
+    expect(estimate.preview).toBe(false)
+    expect(estimate.options[2].comparison[9].cost).toBe(55880)
+    await expect(page.locator('#project table')).toContainText('$5,500')
+    await expect(page.locator('#investment')).toContainText('$55,880')
+    const [pdf] = await Promise.all([page.waitForEvent('download'), click('Download estimate')])
+    expect(pdf.suggestedFilename()).toBe(estimate.reference + '.pdf')
     expect(errors).toEqual([])
   } finally {
     server.close()

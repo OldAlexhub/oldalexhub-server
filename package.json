@@ -22,6 +22,7 @@
     "format": "prettier --write app.ts server.ts controllers routes middleware scripts services db models shared test"
   },
   "dependencies": {
+    "@types/luxon": "3.7.6",
     "cookie-parser": "1.4.7",
     "cors": "2.8.6",
     "decimal.js": "10.6.0",
@@ -29,10 +30,12 @@
     "express": "5.3.0",
     "express-rate-limit": "8.7.6",
     "helmet": "9.0.0",
+    "luxon": "3.7.2",
     "mongoose": "9.14.2",
     "nodemailer": "11.4.1",
     "otpauth": "9.6.0",
     "pdfkit": "0.21.0",
+    "stripe": "23.4.0",
     "tsx": "4.23.18",
     "zod": "4.6.7"
   },

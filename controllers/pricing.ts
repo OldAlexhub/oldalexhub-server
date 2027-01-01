@@ -1,12 +1,25 @@
-import { commercialLabels,extraLabels } from '../services/offering'
-import { prepare,prices,readiness,annual,table,extras } from '../services/pricingPolicy'
-import { calculate,creditCap,scheduleText } from '../services/publicPricing'
+import { build } from '../services/release'
+import { Decimal as D } from 'decimal.js'
+import { example, names, reserves, factors } from '../services/features'
+import { commercialLabels, extraLabels } from '../services/offering'
+import {
+  upgrade,
+  prepare,
+  prices,
+  readiness,
+  annual,
+  table,
+  extras,
+} from '../services/pricingPolicy'
+import { calculate, creditCap, scheduleText } from '../services/publicPricing'
 import type { RequestHandler } from 'express'
 import { Scenario, Override, Research, Proposal, Version } from '../models/pricing'
 import { z } from 'zod'
-import { Config, Organization, Discovery, current, audit } from '../models/index'
+import { Config, Lead, Organization, Discovery, current, audit } from '../models/index'
 import { digest, token, id, fail, origin } from '../middleware/security'
 import {
+  dimensions,
+  money,
   policySchema,
   quote,
   estimateSchema,
@@ -20,7 +33,7 @@ import {
 import { sections, plans, milestones } from '../shared/proposal'
 import { usd } from '../shared/comparison'
 import { document } from '../services/pdf'
-import { mail } from '../services/mail'
+import { mail, notify, office } from '../services/mail'
 const day = 864e5
 const note = z.string().trim().min(1).max(4000)
 const validOrg = async (value: unknown) => Organization.findById(id.parse(value)).orFail()
@@ -29,12 +42,21 @@ export const pricingWorkspace: RequestHandler = async (_req, res) => {
     { status: { $in: ['Sent', 'Viewed', 'Approved'] }, expires: { $lte: new Date() } },
     { status: 'Expired' },
   )
-  const active=await current()
-  const versions=await Config.find().sort({ version: -1 }).limit(50)
+  const active = await current()
+  const versions = await Config.find().sort({ version: -1 }).limit(50)
   res.json({
     active,
-    prepared:prepare(active.policy),commercialLabels,extraLabels,
-    versions: versions.map(v=>({...v.toObject(),issues:v.state==='Draft'?readiness(v.policy):[],editable:prepare(v.policy)})),
+    prepared: upgrade(active.policy),
+    names,
+    reserves,
+    factors,
+    commercialLabels,
+    extraLabels,
+    versions: versions.map((v) => ({
+      ...v.toObject(),
+      issues: v.state === 'Draft' ? readiness(v.policy) : [],
+      editable: upgrade(v.policy),
+    })),
     scenarios: await Scenario.find().sort({ createdAt: -1 }).limit(100),
     research: await Research.find().limit(200),
     proposals: await Proposal.find().select('-link').sort({ createdAt: -1 }).limit(100),
@@ -46,14 +68,36 @@ export const pricingWorkspace: RequestHandler = async (_req, res) => {
     monthly,
   })
 }
-export const previewPolicy:RequestHandler=async(req,res)=>{
- const policy=policySchema.parse(req.body.policy)
- if(!policy.offer)fail(422,'Prepare public pricing fields first.')
- const active=await current()
- const p=prepare(policy)
- const selection=req.body.selection??{tier:1,solution:0}
- const proposed=calculate(p,active.version,selection,true)
- res.json({issues:readiness(p),active:prices(active.policy),rates:prices(p),proposed,previous:active.policy.offer&&active.policy.offer.solutions[selection.solution]?calculate(active.policy,active.version,selection):null})
+export const previewPolicy: RequestHandler = async (req, res) => {
+  const policy = policySchema.parse(req.body.policy)
+  if (!policy.offer) fail(422, 'Prepare public pricing fields first.')
+  const active = await current()
+  const p = prepare(policy)
+  const selection = req.body.selection ?? { tier: 1, solution: 0 }
+  const proposed = calculate(
+    p,
+    active.version,
+    p.offer.release
+      ? {
+          tier: selection.tier,
+          design: selection.design ?? { ...example, products: [selection.solution ?? 1] },
+        }
+      : selection,
+    true,
+  )
+  res.json({
+    issues: readiness(p),
+    active: prices(active.policy),
+    rates: prices(p),
+    proposed,
+    previous:
+      active.policy.offer &&
+      !p.offer.release &&
+      !active.policy.offer.release &&
+      active.policy.offer.solutions[selection.solution]
+        ? calculate(active.policy, active.version, selection)
+        : null,
+  })
 }
 export const createPolicy: RequestHandler = async (req, res) => {
   const policy = policySchema.parse(req.body.policy)
@@ -71,9 +115,9 @@ export const publishPolicy: RequestHandler = async (req, res) => {
   const effective = req.body.effective
     ? new Date(z.iso.datetime().parse(req.body.effective))
     : new Date()
-  const candidate=await Config.findOne({_id:id.parse(req.params.id),state:'Draft'}).orFail()
-  const issues=readiness(policySchema.parse(candidate.policy))
-  if(issues.length)fail(422,'Pricing not ready. '+issues.slice(0,3).join(' · '))
+  const candidate = await Config.findOne({ _id: id.parse(req.params.id), state: 'Draft' }).orFail()
+  const issues = readiness(policySchema.parse(candidate.policy))
+  if (issues.length) fail(422, 'Pricing not ready. ' + issues.slice(0, 3).join(' · '))
   const draft = await Config.findOneAndUpdate(
     { _id: id.parse(req.params.id), state: 'Draft' },
     { $set: { effective, state: 'Published', updatedBy: res.locals.user.id } },
@@ -113,6 +157,8 @@ export const updateResearch: RequestHandler = async (req, res) => {
     { returnDocument: 'after' },
   ).orFail()
   await audit(res.locals.user.id, 'Research updated', record.id)
+  if (record.shared && record.progress === 'Complete')
+    await notify(record.org, 'Research completion', record.name, 'research:' + record.id)
   res.json(record)
 }
 export const estimate: RequestHandler = async (req, res) => {
@@ -135,7 +181,7 @@ export const estimate: RequestHandler = async (req, res) => {
   if (input.credit) {
     research = await Research.findOne({ _id: id.parse(req.body.research), org: org.id }).orFail()
     if (
-      input.credit > creditCap(config.policy,research.paid) ||
+      input.credit > creditCap(config.policy, research.paid) ||
       Date.now() > research.paidOn.getTime() + config.policy.creditDays * day ||
       (await Proposal.exists({ credit: research.id }))
     )
@@ -173,21 +219,39 @@ function publicFinancials(s: any) {
     'Negotiated discount': usd(q.input.discount),
     'Research credit': usd(q.input.credit),
     Payable: usd(q.payable),
-    'Payment milestones': q.schedule?scheduleText(q.schedule):milestones.map((k, i) => k + '   ' + usd(q.milestones[i])).join('\n'),
+    'Payment milestones': q.schedule
+      ? scheduleText(q.schedule)
+      : milestones.map((k, i) => k + '   ' + usd(q.milestones[i])).join('\n'),
     'Defect warranty': p.warrantyDays + ' days',
   }
-  lines['Complete Independence']='No monthly OAH service charge. You manage hosting, maintenance, updates and backups. Operating costs remain your responsibility.'
-  if(p.offer){
-   const services=table(p,q.tier)
-   lines['Pricing version']=String(s.version)
-   for(const [k,v] of Object.entries(p.offer.terms))lines[commercialLabels[k as keyof typeof commercialLabels]]=String(v)
-   lines['Additional charges']=extras(p,q.tier).map(x=>[x.name,x.allowance,x.method,x.unit,x.trigger,x.handling,x.approval].join(' · ')).join('\n')
-   for(const [k,v] of Object.entries(services))if(!k.includes('OAH base'))lines['Service · '+k]=v.every(x=>x===v[0])?v[0]:v.map((val,i)=>(['Independent',...plans][i])+' · '+val).join(' / ')
+  if (q.feature) {
+    lines['Selected service'] = q.feature.service
+    lines['Ownership model'] = ['Complete Independence', ...plans][q.feature.plan]
+    lines['Included release'] = s.scope
+  }
+  lines['Complete Independence'] =
+    'No monthly OAH service charge. You manage hosting, maintenance, updates and backups. Operating costs remain your responsibility.'
+  if (p.offer) {
+    const services = table(p, q.tier)
+    lines['Pricing version'] = String(s.version)
+    for (const [k, v] of Object.entries(p.offer.terms))
+      lines[commercialLabels[k as keyof typeof commercialLabels]] = String(v)
+    lines['Additional charges'] = extras(p, q.tier)
+      .map((x) =>
+        [x.name, x.allowance, x.method, x.unit, x.trigger, x.handling, x.approval].join(' · '),
+      )
+      .join('\n')
+    for (const [k, v] of Object.entries(services))
+      if (!k.includes('OAH base'))
+        lines['Service · ' + k] = v.every((x) => x === v[0])
+          ? v[0]
+          : v.map((val, i) => ['Independent', ...plans][i] + ' · ' + val).join(' / ')
   }
   plans.forEach((label, i) => {
-    if(p.offer){
-     lines[label]=usd(q.recurring[i].monthly)+'/month · '+usd(annual(q.recurring[i].monthly))+'/year'
-     return
+    if (p.offer) {
+      lines[label] =
+        usd(q.recurring[i].monthly) + '/month · ' + usd(annual(q.recurring[i].monthly)) + '/year'
+      return
     }
     const plan = p.plans[i]
     lines[label] =
@@ -220,17 +284,23 @@ function clientView(p: any) {
     decision: p.decision,
   }
 }
-export async function listForClient(org: string) {
-  await Proposal.updateMany(
-    { org, status: { $in: ['Sent', 'Viewed'] }, expires: { $lte: new Date() } },
-    { status: 'Expired' },
-  )
+export async function listForClient(org: string, preview = false) {
+  if (!preview)
+    await Proposal.updateMany(
+      { org, status: { $in: ['Sent', 'Viewed'] }, expires: { $lte: new Date() } },
+      { status: 'Expired' },
+    )
   return (
     await Proposal.find({
       org,
       status: { $in: ['Sent', 'Viewed', 'Accepted', 'Declined', 'Expired'] },
     }).sort({ createdAt: -1 })
-  ).map(clientView)
+  ).map((p) => {
+    const view = clientView(p)
+    if (preview && ['Sent', 'Viewed'].includes(view.status) && view.expires <= new Date())
+      view.status = 'Expired'
+    return view
+  })
 }
 export function proposalPdf(p: any) {
   return document('Proposal ' + p.number + ' / v' + p.revision, Object.entries(p.content))
@@ -343,11 +413,21 @@ export async function respond(p: any, raw: unknown, actor: string) {
     .object({
       status: z.enum(['Accepted', 'Declined']),
       name: note,
-      hosting: z.enum(Object.hasOwn(p.content,'Complete Independence')?[...plans,'Complete Independence']:plans),
+      hosting: z.enum(
+        Object.hasOwn(p.content, 'Complete Independence')
+          ? [...plans, 'Complete Independence']
+          : plans,
+      ),
       reason: z.string().max(2000).optional(),
     })
     .parse(raw)
   const scenario = await Scenario.findById(p.scenario).orFail()
+  if (
+    status === 'Accepted' &&
+    scenario.snapshot?.feature &&
+    hosting !== ['Complete Independence', ...plans][scenario.snapshot.feature.plan]
+  )
+    fail(422, 'Request a revised proposal before changing the ownership model.')
   const decision = {
     status,
     name,
@@ -378,6 +458,14 @@ export async function respond(p: any, raw: unknown, actor: string) {
     createdBy: actor,
   })
   await audit(actor, 'Proposal ' + status, p.id)
+  if (status === 'Accepted')
+    await mail(
+      office,
+      'Proposal acceptance | ' + p.number,
+      name + ' accepted ' + hosting,
+      undefined,
+      { key: 'accepted:' + p.id },
+    )
   return clientView(result)
 }
 export const reviewProposal: RequestHandler = async (req, res) => {
@@ -394,4 +482,90 @@ export const reviewProposal: RequestHandler = async (req, res) => {
     p.status = 'Viewed'
   }
   res.json(clientView(p))
+}
+export const inquiryEstimate: RequestHandler = async (req, res) => {
+  const lead = await Lead.findById(id.parse(req.params.id)).orFail()
+  const saved = lead.inquiry?.pricing
+  const active = await current()
+  const p = prepare(active.policy)
+  if (
+    !p.offer.release ||
+    !saved?.selection?.design ||
+    saved.preview ||
+    saved.version !== active.version ||
+    readiness(p).length
+  )
+    fail(422, 'Review the current approved feature policy and obtain an updated selection.')
+  const r = calculate(p, active.version, saved.selection)
+  const a = r.selection
+  if (
+    !r.gross ||
+    r.balance === null ||
+    !r.release ||
+    !a.design ||
+    r.reference !== saved.reference ||
+    req.body.confirm !== true
+  )
+    fail(422, 'Review the selected plan, scope and pricing before continuing.')
+  const effort = build(
+    p,
+    r.tier,
+    a.company ? quote({ ...blank, company: a.company }, p).size! : p.size[r.tier],
+    a.design,
+    a.company?.users,
+  )
+  const reserve = p.offer.release.reserve
+  const company =
+    a.company ??
+    Object.fromEntries(dimensions.map((k, i) => [k, r.tier ? p.bounds[i][r.tier - 1] : i ? 1 : 0]))
+  const input = {
+    ...structuredClone(blank),
+    company,
+    inHours: true,
+    overridePrice: r.gross,
+    reason: 'Reviewed feature estimate ' + r.reference,
+    discount: r.discount,
+  }
+  input.hours[4] = money(new D(effort.hours))
+  input.expenses[0] = money(D.sum(...reserve.slice(1).map((n) => n ?? 0)))
+  input.researchCost = reserve[0]!
+  let research
+  if (req.body.research) {
+    research = await Research.findOne({ _id: id.parse(req.body.research), org: lead.org }).orFail()
+    if (
+      !r.applied ||
+      Date.now() > research.paidOn.getTime() + p.creditDays * day ||
+      (await Proposal.exists({ credit: research.id }))
+    )
+      fail(422, 'Credit unavailable.')
+    input.credit = Math.min(r.applied, creditCap(p, research.paid))
+  }
+  const q = quote(input, p, active.version)
+  if (q.payable < q.minimum || q.tier !== r.tier) fail(422, 'Review delivery costs and tier.')
+  const service =
+    r.options[a.plan].name +
+    ' · ' +
+    usd(r.options[a.plan].monthly) +
+    '/month base · ' +
+    (a.plan && a.design.contract ? '12 months' : 'No fixed term')
+  const scope = [
+    ...r.release.items.map((v) => v.name + ' × ' + v.count + ' · ' + v.scope),
+    ...r.release.deferred.map((x) => 'Deferred · ' + x),
+    ...r.release.review.map((x) => 'Excluded pending review · ' + x),
+  ].join('\n')
+  const row = await Scenario.create({
+    org: lead.org,
+    version: active.version,
+    policy: p,
+    name: r.reference,
+    scope,
+    snapshot: {
+      ...q,
+      feature: { reference: r.reference, service, plan: a.plan, contract: a.design.contract },
+    },
+    research: research?.id,
+    createdBy: res.locals.user.id,
+  })
+  await audit(res.locals.user.id, 'Approved feature estimate', row.id, r.reference)
+  res.json({ id: row.id })
 }

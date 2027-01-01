@@ -1,3 +1,5 @@
+import { serviceHours } from '../services/billing'
+import { configuration } from '../services/stripe'
 import type { RequestHandler } from 'express'
 import { Attachment } from '../models/portal'
 import { z } from 'zod'
@@ -8,7 +10,8 @@ import { records } from '../models/operations'
 import { paymentStatus } from './operations'
 import { Proposal, Research } from '../models/pricing'
 import { respond, proposalPdf, listForClient } from './pricing'
-import { mail } from '../services/mail'
+import { notify } from '../services/mail'
+import { newTicket } from '../services/delivery'
 export const downloadFile: RequestHandler = async (req, res) => {
   const user = res.locals.user
   const file = await Attachment.findOne({
@@ -68,10 +71,12 @@ export const shareFile: RequestHandler = async (req, res) => {
     { shared, updatedBy: res.locals.user.id },
   ).orFail()
   await audit(res.locals.user.id, shared ? 'Approved PDF' : 'Unshared PDF', file.id)
+  if (shared) await notify(file.org, 'New document', file.name, 'doc:' + file.id)
   res.json({ ok: true })
 }
 export const organizationPortal: RequestHandler = async (_req, res) => {
-  const { org } = res.locals.user
+  const preview = res.locals.user.role === 'admin'
+  const org = preview ? id.parse(_req.params.org) : res.locals.user.org
   const groups: Record<string, unknown> = {}
   for (const [key, fields] of Object.entries(visible)) {
     const rows = await records[key]
@@ -80,20 +85,27 @@ export const organizationPortal: RequestHandler = async (_req, res) => {
       .limit(100)
     groups[key] = await Promise.all(
       rows.map(async (r) => ({
+        id: r.id,
+        revision: r.revision,
         name: r.name,
         description: r.description,
         ...Object.fromEntries(fields.map((k) => [k, r.fields[k]])),
+        ...(key === 'Maintenance Agreements'
+          ? { automatic: !!r.billing?.enabled, used: await serviceHours(r) }
+          : {}),
         ...(key === 'Invoices' ? await paymentStatus(r) : {}),
       })),
     )
   }
   res.json({
-    organization: (await Organization.findById(org)).name,
+    stripe: configuration(),
+    preview,
+    organization: (await Organization.findById(org).orFail()).name,
     groups,
     discovery: await Discovery.find({ org }).select('answers createdAt'),
     research: await Research.find({ org, shared: true }).select('name progress'),
     files: await Attachment.find({ org, shared: true }).select('name kind'),
-    proposals: await listForClient(org),
+    proposals: await listForClient(org, preview),
   })
 }
 export const downloadProposal: RequestHandler = async (req, res) => {
@@ -112,30 +124,5 @@ export const respondToProposal: RequestHandler = async (req, res) => {
   }).orFail()
   res.json(await respond(p, req.body, res.locals.user.id))
 }
-export const createTicket: RequestHandler = async (req, res) => {
-  const { name, description, type } = z
-    .object({
-      name: z.string().trim().min(1).max(160),
-      description: z.string().trim().min(1).max(4000),
-      type: z.enum(['Support', 'Enhancement', 'Data export']),
-    })
-    .parse(req.body)
-  const user = res.locals.user
-  const ticket = await records['Support Tickets'].create({
-    name,
-    description,
-    fields: { type, status: 'Open', reply: '' },
-    org: user.org,
-    shared: true,
-    archived: false,
-    createdBy: user.id,
-    revision: 1,
-  })
-  await audit(user.id, 'Submitted ' + type, ticket.id)
-  await mail(
-    process.env.INTERNAL_EMAIL || 'staff@oah.test',
-    'Client portal request',
-    'Review ticket ' + ticket.id + ' in the administration workspace.',
-  )
-  res.json({ id: ticket.id })
-}
+export const createTicket: RequestHandler = async (req, res) =>
+  res.json(await newTicket(req.body, res.locals.user))

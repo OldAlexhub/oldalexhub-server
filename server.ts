@@ -1,3 +1,4 @@
+import { startJobs } from './services/jobs'
 import { connect } from './db/connect'
 import { initialize } from './models/index'
 import { app } from './app'
@@ -9,6 +10,7 @@ mailSettings(process.env)
 await connect()
 await initialize()
 await syncAdministrator(process.env)
+startJobs()
 app.listen(Number(process.env.PORT || 4000), process.env.BIND_ADDRESS || '127.0.0.1', () =>
   console.log('API ready'),
 )

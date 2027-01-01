@@ -46,5 +46,9 @@ export const Notification = model('Notifications', {
   subject: String,
   status: String,
   providerId: String,
+  dedupe: { type: String, unique: true, sparse: true },
+  payload: { type: Object, select: false },
+  attempts: Number,
+  lockedUntil: Date,
   lead: String,
 })

@@ -31,7 +31,7 @@ export function document(title: string, lines: [string, string][]) {
     const prominent = k === 'Payable' || k === 'Net savings'
     doc.font('Helvetica').fontSize(prominent ? 14 : 11)
     const height = doc.heightOfString(v, { width: 504, lineGap: 3 })
-    const labelHeight=doc.font('Helvetica-Bold').fontSize(11).heightOfString(k,{width:504})
+    const labelHeight = doc.font('Helvetica-Bold').fontSize(11).heightOfString(k, { width: 504 })
     if (doc.y + Math.min(height, 400) + labelHeight + 15 > 720) doc.addPage()
     if (prominent) doc.rect(54, doc.y, 3, 38).fill('#c4974e')
     const x = prominent ? 66 : 54

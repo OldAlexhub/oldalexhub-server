@@ -1,4 +1,6 @@
-import {reviewed} from './pricingFixture'
+import { example } from '../services/features'
+import { Config } from '../models/index'
+import { approvedRelease, reviewed } from './pricingFixture'
 import { beforeAll, afterAll, expect, it } from 'vitest'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import request from 'supertest'
@@ -21,6 +23,7 @@ let csrf = '',
   other = ''
 const secret = 'local-only-random-' + crypto.randomUUID()
 const answers = {
+  eligibility: 'None of the above',
   company: 'Test',
   industry: 'Retail',
   employees: '10',
@@ -96,6 +99,21 @@ it('serves a comparison PDF', async () => {
   const r = await request(app).post('/api/comparison.pdf').send(sample).expect(200)
   expect(r.body.toString('ascii', 0, 4)).toBe('%PDF')
 })
+it('keeps unapproved pricing off public hosts and out of forwarded requests', async () => {
+  const base = '/api/public/pricing'
+  const result = await request(app).get(base).set('Host', 'public.example.test').expect(503)
+  expect(result.body.error).toContain('approval')
+  await request(app)
+    .post(base + '/estimate')
+    .set('Forwarded', 'for=192.0.2.1')
+    .send({ tier: 1 })
+    .expect(503)
+  await request(app)
+    .post(base + '/pdf')
+    .set('Host', 'public.example.test')
+    .send({ tier: 1 })
+    .expect(503)
+})
 it('preserves versions and approves a client-safe proposal with a single research credit', async () => {
   const post = (path: string, body: object) =>
     admin
@@ -127,6 +145,23 @@ it('preserves versions and approves a client-safe proposal with a single researc
     },
   }
   await post('estimate', values).expect(422)
+  const expired = (
+    await post('research', {
+      org,
+      name: 'Earlier study',
+      progress: 'Complete',
+      paid: 100,
+      paidOn: '2001-01-01',
+      shared: true,
+    }).expect(200)
+  ).body._id
+  const denied = await post('estimate', {
+    ...values,
+    research: expired,
+    approve: true,
+    input: { ...values.input, reason: 'Check expired credit' },
+  }).expect(422)
+  expect(denied.body.error).toBe('Research credit unavailable')
   const scenario = (
     await post('estimate', {
       ...values,
@@ -134,11 +169,70 @@ it('preserves versions and approves a client-safe proposal with a single researc
       input: { ...values.input, reason: 'Approved for test' },
     }).expect(200)
   ).body
-  const invalid=(await post('policy',{policy:defaults})).body
-  await post('policy/'+invalid._id+'/publish',{}).expect(422)
+  const invalid = (await post('policy', { policy: defaults })).body
+  await post('policy/' + invalid._id + '/publish', {}).expect(422)
+  const preview = (
+    await post('policy/preview', {
+      policy: reviewed(),
+      selection: { tier: 0, solution: 0 },
+    }).expect(200)
+  ).body
+  expect(preview.issues).toEqual([])
+  expect(preview.active[0].monthly[1]).toBe(120)
+  expect(preview.rates[0].monthly[1]).toBe(125)
+  expect(preview.proposed.low).toBe(1500)
   const policy = (await post('policy', { policy: { ...reviewed(), developmentMargin: 0.5 } })).body
   await post('policy/' + policy._id + '/publish', {}).expect(200)
   expect((await Scenario.findById(scenario._id))?.snapshot.minimum).toBe(10000)
+  const paid = (
+    await post('research', {
+      org,
+      name: 'Small project',
+      progress: 'Complete',
+      paid: 500,
+      paidOn: new Date().toISOString().slice(0, 10),
+      shared: true,
+    }).expect(200)
+  ).body
+  const projected = (
+    await request(app)
+      .post('/api/public/pricing/estimate')
+      .send({ tier: 1, investment: 20000 })
+      .expect(200)
+  ).body
+  const priced = (
+    await post('estimate', {
+      ...values,
+      research: paid._id,
+      approve: true,
+      input: {
+        ...values.input,
+        company: { employees: 11, users: 6 },
+        overridePrice: 20000,
+        credit: 500,
+        reason: 'Verify published example',
+      },
+    }).expect(200)
+  ).body
+  expect(priced.snapshot.schedule).toEqual(
+    projected.schedule.map(
+      ({ percent, gross, credit, discount, due, remaining }: Record<string, number>) => ({
+        percent,
+        gross,
+        credit,
+        discount,
+        due,
+        remaining,
+      }),
+    ),
+  )
+  const proposal = (await post('proposals', { scenario: priced._id, fields: sections }).expect(200))
+    .body
+  expect(proposal.content['Payment milestones']).toContain('Due $5,500.00')
+  expect(proposal.content['Fully managed']).toContain('$3,588.00/year')
+  expect(proposal.content['Complete Independence']).toBeTruthy()
+  expect(JSON.stringify(proposal.content)).not.toMatch(/private test|margin|profitability/i)
+  await admin.get('/api/admin/proposals/' + proposal.id + '/pdf').expect(200)
   for (let n = 0; n < 2; n++) {
     const p = (await post('proposals', { scenario: scenario._id, fields: sections }).expect(200))
       .body
@@ -280,6 +374,7 @@ it('links one invited assessment to the qualified inquiry and sends two local me
     employees: '12',
     problem: 'Rekeying orders',
     email: 'inquiry@example.test',
+    eligibility: 'None of the above',
     consent: true,
   }
   const url = '/api/intake/inquiry'
@@ -313,25 +408,88 @@ it('revokes sessions', async () => {
   await admin.post('/api/auth/logout').set('x-csrf-token', csrf).send({}).expect(200)
   await admin.get('/api/me').expect(401)
 })
-it('serves only customer fields and checks selections, versions, PDF and consent',async()=>{
- const base='/api/public/pricing'
- const {body:catalog}=await request(app).get(base).expect(200)
- expect(catalog.preview).toBe(false)
- const count=await Lead.countDocuments()
- const choice={tier:1,investment:20000,version:catalog.version}
- const {body:r}=await request(app).post(base+'/estimate').send(choice).expect(200)
- expect(r.options[2].comparison[9].oah).toBe(55880)
- expect(JSON.stringify([r,catalog])).not.toMatch(/private test|minimumPrice|deliveryCost|multiplier|profit|margin|override|difficultyWeights/i)
- const pdf=await request(app).post(base+'/pdf').send(r.selection).expect(200)
- expect(pdf.headers['content-disposition']).toContain(r.reference)
- expect(pdf.body.toString('ascii',0,4)).toBe('%PDF')
- expect(await Lead.countDocuments()).toBe(count)
- for(const data of [{...choice,tier:6},{company:{employees:1}},{tier:1,company:{users:4}},{...choice,initial:1},{...choice,investment:0},{...choice,extraHours:-2}]){
- await request(app).post(base+'/estimate').send(data).expect(400)
- }
- await request(app).post(base+'/pdf').send({...choice,version:1}).expect(409)
- const details={...answers,email:'share@example.test',pricing:r.selection}
- await request(app).post('/api/intake/inquiry').send(details).expect(400)
- await request(app).post('/api/intake/inquiry').send({...details,sharePricing:true}).expect(202)
- expect((await Lead.findOne({email:details.email}))?.inquiry.pricing.reference).toBe(r.reference)
+it('serves only customer fields and checks selections, versions, PDF and consent', async () => {
+  const base = '/api/public/pricing'
+  const { body: catalog } = await request(app).get(base).expect(200)
+  expect(catalog.preview).toBe(false)
+  const count = await Lead.countDocuments()
+  const choice = { tier: 1, investment: 20000, version: catalog.version }
+  const { body: r } = await request(app)
+    .post(base + '/estimate')
+    .send(choice)
+    .expect(200)
+  expect(r.options[2].comparison[9].oah).toBe(55880)
+  expect(JSON.stringify([r, catalog])).not.toMatch(
+    /private test|minimumPrice|deliveryCost|multiplier|profit|margin|override|difficultyWeights/i,
+  )
+  const pdf = await request(app)
+    .post(base + '/pdf')
+    .send(r.selection)
+    .expect(200)
+  expect(pdf.headers['content-disposition']).toContain(r.reference)
+  expect(pdf.body.toString('ascii', 0, 4)).toBe('%PDF')
+  expect(await Lead.countDocuments()).toBe(count)
+  for (const data of [
+    { ...choice, tier: 6 },
+    { company: { employees: 1 } },
+    { company: { employees: 1, revenue: 12345 } },
+    { tier: 1, company: { users: 4 } },
+    { ...choice, initial: 1 },
+    { ...choice, investment: 0 },
+    { ...choice, extraHours: -2 },
+  ]) {
+    await request(app)
+      .post(base + '/estimate')
+      .send(data)
+      .expect(400)
+  }
+  await request(app)
+    .post(base + '/pdf')
+    .send({ ...choice, version: 1 })
+    .expect(409)
+  const details = { ...answers, email: 'share@example.test', pricing: r.selection }
+  await request(app).post('/api/intake/inquiry').send(details).expect(400)
+  await request(app)
+    .post('/api/intake/inquiry')
+    .send({ ...details, sharePricing: true })
+    .expect(202)
+  expect((await Lead.findOne({ email: details.email }))?.inquiry.pricing.reference).toBe(
+    r.reference,
+  )
+})
+it('preserves the approved questionnaire snapshot on consent and rejects restricted inquiries', async () => {
+  await Config.create({
+    version: 100,
+    state: 'Published',
+    policy: approvedRelease(),
+    effective: new Date(),
+    createdBy: 'test',
+  })
+  const choice = {
+    tier: 1,
+    version: 100,
+    plan: 1,
+    design: { ...example, functions: [2], contract: true, systems: 1, frequency: 'Daily' },
+  }
+  const { body: r } = await request(app)
+    .post('/api/public/pricing/estimate')
+    .send(choice)
+    .expect(200)
+  expect(JSON.stringify(r)).not.toMatch(/deliveryCost|reserve|margin|minimumPrice|\bweights\b/)
+  const data = {
+    ...answers,
+    email: 'design@example.test',
+    pricing: r.selection,
+    sharePricing: true,
+  }
+  await request(app)
+    .post('/api/intake/inquiry')
+    .send({ ...data, eligibility: 'Adult entertainment' })
+    .expect(422)
+  await request(app).post('/api/intake/inquiry').send(data).expect(202)
+  const lead = await Lead.findOne({ email: data.email }).orFail()
+  expect(lead.inquiry.pricing.selection.design).toEqual(choice.design)
+  expect(lead.inquiry.pricing.reference).toBe(r.reference)
+  expect(await Notification.countDocuments({ lead: lead.id, status: 'Local' })).toBe(2)
+  expect(await Config.exists({ version: 1 })).toBeTruthy()
 })

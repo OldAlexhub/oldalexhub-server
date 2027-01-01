@@ -1,3 +1,5 @@
+import { financial, commercial } from './routes/commercial'
+import { webhook } from './services/stripe'
 import express, { type ErrorRequestHandler } from 'express'
 import mongoose from 'mongoose'
 import { z } from 'zod'
@@ -13,11 +15,12 @@ import { content, editorial } from './routes/content'
 import { portal } from './routes/portal'
 import { operations } from './routes/operations'
 import { pricing, publicProposal } from './routes/pricing'
-import {publicPricing} from './routes/publicPricing'
+import { publicPricing } from './routes/publicPricing'
 import { crm, intakeRouter } from './routes/crm'
 export const app = express()
 app.disable('x-powered-by')
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1)
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json', limit: '1mb' }), webhook)
 app.use(
   helmet(),
   cors({ origin, credentials: true }),
@@ -38,7 +41,8 @@ app.get('/api/health', (_req, res) => res.json({ database: mongoose.connection.r
 app.post('/api/comparison.pdf', rateLimit({ windowMs: 60000, limit: 15 }), async (req, res) =>
   res.type('pdf').send(await report(assumptions.parse(req.body))),
 )
-app.use('/api/public/pricing',publicPricing)
+app.use('/api/public', financial)
+app.use('/api/public/pricing', publicPricing)
 app.use('/api/intake', intakeRouter)
 app.use('/api/auth', security)
 app.use('/api/proposal', publicProposal)
@@ -46,10 +50,20 @@ app.use('/api/content', content)
 app.use('/api', auth)
 app.use('/api/admin/content', editorial)
 app.get('/api/me', (_req, res) => res.json({ ...res.locals.user, csrf: res.locals.session.csrf }))
+app.use('/api', commercial)
 app.use('/api', portal)
 app.use('/api/admin', crm, operations, pricing)
 app.use((_req, res) => res.status(404).json({ error: 'Not found' }))
-const errors: ErrorRequestHandler = (err, _req, res, _next) => {
+const errors: ErrorRequestHandler = (err, req, res, _next) => {
+  if (req.path.startsWith('/api/public/pricing') && err.status === 503)
+    return res.status(503).json({ error: 'Pricing is awaiting commercial approval.' })
+  if (
+    err.status === 409 &&
+    (req.path.startsWith('/api/public/pricing') || req.path === '/api/intake/inquiry')
+  )
+    return res
+      .status(409)
+      .json({ error: 'Pricing changed. Refresh the pricing page to use the latest prices.' })
   const status =
     err instanceof z.ZodError
       ? 400

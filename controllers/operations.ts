@@ -1,3 +1,7 @@
+import { locked, settings } from '../services/business'
+import { serviceHours, settlement, nextNumber, sendBill, receipt } from '../services/billing'
+import { notify } from '../services/mail'
+import { fail } from '../middleware/security'
 import type { RequestHandler } from 'express'
 import { records } from '../models/operations'
 import { Decimal as D } from 'decimal.js'
@@ -9,19 +13,7 @@ import { id } from '../middleware/security'
 const kind = z.string().refine((v) => Object.hasOwn(modules, v))
 export const sum = (rows: any[], k: string) =>
   rows.reduce((s, r) => s.add(r[k] || 0), new D(0)).toNumber()
-export async function paymentStatus(invoice: any) {
-  const paid = sum(
-    (
-      await records.Payments.find({
-        org: invoice.org,
-        'fields.invoice': invoice.id,
-        archived: false,
-      })
-    ).map((p) => p.fields),
-    'amount',
-  )
-  return { paid, balance: new D(invoice.fields.amount).sub(paid).toNumber() }
-}
+export const paymentStatus = settlement
 export const listRecords: RequestHandler = async (req, res) => {
   const type = kind.parse(req.params.type)
   const org = id.optional().parse(req.query.org)
@@ -35,6 +27,9 @@ export const listRecords: RequestHandler = async (req, res) => {
     await Promise.all(
       rows.map(async (r) => ({
         ...r.toObject(),
+        billing: r.billing
+          ? { intent: !!r.billing.intent, state: r.billing.state, enabled: r.billing.enabled }
+          : undefined,
         ...(type === 'Invoices' ? await paymentStatus(r) : {}),
       })),
     ),
@@ -53,21 +48,77 @@ export const saveRecord: RequestHandler = async (req, res) => {
         .orFail()
     }
   const actor = res.locals.user.id
-  const update = { name, description, internal, shared, fields, org, updatedBy: actor }
-  const row = req.body.id
-    ? await records[type]
-        .findOneAndUpdate(
-          { _id: id.parse(req.body.id), org, revision: z.number().int().parse(req.body.revision) },
-          { $set: update, $inc: { revision: 1 } },
-          { returnDocument: 'after' },
-        )
-        .orFail()
-    : await records[type].create({ ...update, createdBy: actor, archived: false, revision: 1 })
+  if (
+    req.body.id &&
+    (['Invoices', 'Payments'].includes(type) ||
+      (await records[type].exists({ _id: id.parse(req.body.id), key: { $exists: true } })))
+  )
+    fail(422, 'Use the dedicated project or billing controls for managed records.')
+  const save = async () => {
+    if (type === 'Payments') {
+      const inv = await records.Invoices.findOne({
+        _id: fields.invoice,
+        org,
+        archived: false,
+      }).orFail()
+      if (
+        (inv.number && inv.key) ||
+        inv.billing?.attempt ||
+        inv.billing?.intent ||
+        inv.fields.cancelled ||
+        !Number(fields.amount) ||
+        Number(fields.amount) > (await settlement(inv)).balance
+      )
+        fail(422, 'Record payment from Finance for this invoice.')
+    }
+    const update = {
+      ...(type === 'Invoices' ? { number: await nextNumber() } : {}),
+      name,
+      description,
+      internal,
+      shared,
+      fields,
+      org,
+      updatedBy: actor,
+    }
+    const row = req.body.id
+      ? await records[type]
+          .findOneAndUpdate(
+            {
+              _id: id.parse(req.body.id),
+              org,
+              revision: z.number().int().parse(req.body.revision),
+            },
+            { $set: update, $inc: { revision: 1 } },
+            { returnDocument: 'after' },
+          )
+          .orFail()
+      : await records[type].create({ ...update, createdBy: actor, archived: false, revision: 1 })
+    return row
+  }
+  const row = type === 'Payments' ? await locked('invoice:' + fields.invoice, save) : await save()
   await audit(actor, type + ' saved', row.id, org)
+  if (type === 'Invoices' && shared) await sendBill(row)
+  if (type === 'Payments' && shared) {
+    const inv = await records.Invoices.findById(fields.invoice)
+    if (inv?.shared) await receipt(inv, row)
+  }
+  if (type === 'Projects' && shared)
+    await notify(
+      org,
+      'Project update',
+      name + ' · ' + description,
+      'update:' + row.id + ':' + row.revision,
+    )
   res.json(row)
 }
 export const archiveRecord: RequestHandler = async (req, res) => {
   const type = kind.parse(req.params.type)
+  if (
+    ['Payments', 'Invoices'].includes(type) ||
+    (await records[type].exists({ _id: id.parse(req.params.id), key: { $exists: true } }))
+  )
+    fail(422, 'Use dedicated record controls.')
   const record = await records[type]
     .findByIdAndUpdate(id.parse(req.params.id), {
       archived: true,
@@ -112,6 +163,12 @@ export const metrics: RequestHandler = async (req, res) => {
   ])
   const maintenance = all['Maintenance Agreements'].filter((r) => r.status === 'Active'),
     hosting = all['Hosting Accounts'].filter((r) => r.status === 'Active')
+  await Promise.all(
+    maintenance.map(async (row) => {
+      if (row.anchor) row.used = await serviceHours({ org: row.org, fields: row })
+    }),
+  )
+  const capacity = (await settings()).capacity
   const mrr = sum([...maintenance, ...hosting], 'monthly')
   const projects = await Promise.all(
     all.Projects.map(async (p) => {
@@ -146,8 +203,12 @@ export const metrics: RequestHandler = async (req, res) => {
         l.createdAt.getTime()) /
       864e5,
   )
-  const invoices = await records.Invoices.find({ ...dates, archived: false })
-  const balances = await Promise.all(invoices.map(paymentStatus))
+  const invoices = await records.Invoices.find({
+    ...dates,
+    archived: false,
+    $or: [{ shared: true }, { key: { $exists: false } }],
+  })
+  const balances = await Promise.all(invoices.map((x) => paymentStatus(x)))
   res.json({
     projects,
     tasks: [
@@ -188,6 +249,9 @@ export const metrics: RequestHandler = async (req, res) => {
         : []),
     ],
     stats: {
+      'Unallocated engineering hours': capacity ? capacity - sum(maintenance, 'included') : null,
+      'Upcoming meetings': all.Projects.filter((p) => p.meeting && new Date(p.meeting) > new Date())
+        .length,
       'Active opportunities': all.Opportunities.filter((r) => r.stage === 'Open').length,
       'Proposals outstanding': proposals.filter(
         (p) => ['Sent', 'Viewed'].includes(p.status) && p.expires > new Date(),
@@ -202,6 +266,14 @@ export const metrics: RequestHandler = async (req, res) => {
         'value',
       ),
       'Collected revenue ($)': sum(all.Payments, 'amount'),
+      'Refunds ($)': sum(all.Payments, 'refund'),
+      'Payment reversals ($)': sum(all.Payments, 'reversed'),
+      'Stripe fees ($)': sum(all.Payments, 'fee'),
+      'Critical incidents': all['Support Tickets'].filter(
+        (x) => x.priority === 1 && x.status !== 'Resolved',
+      ).length,
+      'Awaiting response': all['Support Tickets'].filter((x) => x.unreadAdmin).length,
+      'New inquiries': await Lead.countDocuments({ stage: 'New' }),
       'Monthly recurring revenue ($)': mrr,
       'Annual recurring revenue ($)': new D(mrr).mul(12).toNumber(),
       'Estimated gross profit ($)': projects.some((p) => p.estimatedProfit != null)

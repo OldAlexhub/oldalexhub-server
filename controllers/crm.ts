@@ -1,4 +1,4 @@
-import {inquiryPricing} from '../routes/publicPricing'
+import { inquiryPricing } from '../routes/publicPricing'
 import type { RequestHandler } from 'express'
 import { z } from 'zod'
 import { inquiry, intake, pipeline, revenueLower, ranges, roles } from '../shared/forms'
@@ -18,16 +18,31 @@ import {
   audit,
   current,
 } from '../models/index'
-import { mail } from '../services/mail'
+import { origin, fail as reject } from '../middleware/security'
+import { usd } from '../shared/comparison'
+import { mail, office } from '../services/mail'
 import { mailSettings } from '../services/resend'
 export const submitInquiry: RequestHandler = async (req, res) => {
-  const pricing=await inquiryPricing(req)
-  const answers = {...inquiry.parse(req.body),...(pricing?{pricing}:{})}
+  if (req.body.eligibility !== 'None of the above')
+    reject(
+      422,
+      'We cannot accept this project without confirming eligibility under our Business Ethics policy.',
+    )
+  const estimate = await inquiryPricing(req)
+  const pricing = estimate?.snapshot
+  const answers = { ...inquiry.parse(req.body), ...(pricing ? { pricing } : {}) }
   const { name, email, company, problem, phone } = answers
   const fingerprint = digest(
-    JSON.stringify(['inquiry',email,company.toLowerCase(),problem.toLowerCase(),...(pricing?[pricing.reference]:[])]),
+    JSON.stringify([
+      'inquiry',
+      email,
+      company.toLowerCase(),
+      problem.toLowerCase(),
+      ...(pricing ? [pricing.reference] : []),
+    ]),
   )
-  if (await Lead.exists({ fingerprint })) return res.status(202).json({ ok: true })
+  const prior = await Lead.findOne({ fingerprint })
+  if (prior) return res.status(202).json({ ok: true, reference: prior.inquiry?.reference })
   const createdBy = 'inquiry'
   const lead = new Lead({
     fingerprint,
@@ -40,6 +55,17 @@ export const submitInquiry: RequestHandler = async (req, res) => {
     inquiry: answers,
     history: [{ stage: 'New', at: new Date() }],
   })
+  const reference = 'OAH-' + lead.id.slice(-12).toUpperCase()
+  lead.inquiry = {
+    ...answers,
+    reference,
+    review:
+      /wine|beer|casino|betting|adult entertainment|alcohol|gaming|nightclub|liquor|wager/i.test(
+        answers.industry + ' ' + problem,
+      )
+        ? 'Eligibility review needed'
+        : 'Declared eligible',
+  }
   const org = new Organization({ name: company, createdBy })
   const contact = new Contact({ org: org.id, name, email, phone, createdBy })
   lead.org = org.id
@@ -58,21 +84,94 @@ export const submitInquiry: RequestHandler = async (req, res) => {
       return res.status(202).json({ ok: true })
     throw error
   }
+  const stamp = new Date().toISOString()
+  const details = [
+    name,
+    company,
+    email,
+    phone,
+    answers.industry,
+    answers.employees + ' employees',
+    problem,
+  ]
+    .filter(Boolean)
+    .join('\n')
+  const choice = pricing?.options[pricing.selection.plan]
+  const summary =
+    pricing && choice
+      ? [
+          pricing.reference +
+            ' · Policy ' +
+            pricing.version +
+            (pricing.preview ? ' · Local preview' : ''),
+          pricing.classification,
+          pricing.solution,
+          'Company measures ' + JSON.stringify(pricing.selection.company || {}),
+          ...Object.entries(pricing.release?.answers ?? {})
+            .filter(([, v]) => v != null)
+            .map(([k, v]) => k + ' · ' + v),
+          ...(pricing.release?.items ?? []).map(
+            (v) =>
+              v.name +
+              ' × ' +
+              v.count +
+              ' ' +
+              usd(v.amount) +
+              (v.required ? ' shared dependency' : ''),
+          ),
+          'Recommended ' + pricing.options[pricing.release?.recommendation ?? 0].name,
+          'Selected ' + choice.name,
+          'Development ' +
+            (pricing.gross == null ? 'To assess' : usd(pricing.gross)) +
+            ' · Research ' +
+            usd(pricing.research) +
+            ' · Credit ' +
+            usd(pricing.applied) +
+            ' · Discount ' +
+            usd(pricing.discount),
+          'OAH monthly ' + usd(choice.oah) + ' · Annual subtotal ' + usd(choice.annualTotal),
+          ...choice.comparison
+            .filter((v) => [1, 3, 5, 10].includes(v.year))
+            .map((v) => 'Year ' + v.year + ' · ' + usd(v.cost)),
+          'Unresolved ' + choice.unknown.join(', '),
+          'Qualifying scope only. 30 days to initial release and 30 days of refinement following start conditions.',
+        ].join('\n')
+      : ''
+  const attachment = estimate?.attachment
   await Promise.all([
     mail(
       email,
-      'Old Alex Hub | Consultation request received',
-      'Thank you for sharing your challenge. We will review your message and follow up by email to arrange a free consultation.',
+      "Old Alex Hub | We've Received Your Inquiry " + reference,
+      'Hi ' +
+        name.split(' ')[0] +
+        ',\n\nThank you for reaching out to Old Alex Hub. Your inquiry has been successfully submitted to our team.\n\nReference Number: ' +
+        reference +
+        '\nSubmitted: ' +
+        stamp +
+        '\nContact: ' +
+        office +
+        '\n\nWe will review the information you provided and follow up regarding your requirements and the next steps. If you have any additional information, simply reply to this email.\n\nThank you for considering Old Alex Hub.\nOld Alex Hub, LLC\nOrlando, Florida\n' +
+        office +
+        '\n\n' +
+        details +
+        '\n' +
+        summary,
       lead.id,
+      { attachment, key: lead.id + '-customer' },
     ),
     mail(
-      process.env.INTERNAL_EMAIL || 'staff@oah.test',
-      'New consultation request',
-      'Review lead ' + lead.id + ' in your Old Alex Hub dashboard.',
+      office,
+      'New Business Inquiry | ' + company + ' | ' + reference,
+      stamp + ' · ' + reference + '\n' + details + '\n' + lead.inquiry.review + '\n' + summary,
       lead.id,
+      {
+        attachment,
+        key: lead.id + '-office',
+        action: { label: 'Open dashboard', url: origin + '/admin' },
+      },
     ),
   ])
-  res.status(202).json({ ok: true })
+  res.status(202).json({ ok: true, reference })
 }
 
 const eligible = { stage: { $in: ['Qualified', 'Discovery Scheduled'] }, archived: { $ne: true } }
@@ -235,7 +334,7 @@ export const overview: RequestHandler = async (req, res) => {
       .limit(500),
     Contact.find().sort({ createdAt: -1 }).limit(500),
     User.find(res.locals.user.role === 'admin' ? {} : { role: { $ne: 'client' } }).select(
-      'name role email org disabled',
+      'name role email org disabled password',
     ),
     Lead.aggregate([
       { $match: filter },
@@ -254,7 +353,15 @@ export const overview: RequestHandler = async (req, res) => {
     leads,
     organizations,
     contacts,
-    users,
+    users: users.map((u) => ({
+      _id: u.id,
+      name: u.name,
+      email: u.email,
+      role: u.role,
+      org: u.org,
+      disabled: u.disabled,
+      activated: !!u.password,
+    })),
     metrics,
     followUps,
     ...(res.locals.user.role === 'admin' ? { mailMode: mailSettings(process.env).mode } : {}),

@@ -1,5 +1,5 @@
 import { Decimal as D } from 'decimal.js'
-import {offeringSchema} from './offering'
+import { offeringSchema } from './offering'
 import { z } from 'zod'
 const amount = z.number().min(0).max(100_000_000).multipleOf(0.01)
 const rate = z.number().positive().max(100)
@@ -65,7 +65,7 @@ const plan = z.object({
   overages: z.string(),
 })
 export const policySchema = z.object({
-  offer:offeringSchema.optional(),
+  offer: offeringSchema.optional(),
   weights: vector(4),
   bounds: z.array(z.array(z.number().positive()).length(5).refine(ordered)).length(4),
   size: vector(6),
@@ -203,29 +203,51 @@ export const blank: Estimate = {
   credit: 0,
   discount: 0,
 }
-export function allocate(price:number,credit:number,discount:number,percentages:number[]){
- let gross=new D(price),remaining=gross.sub(credit).sub(discount),coupon=new D(credit),rebate=new D(discount)
- if(remaining.lt(0)||percentages.length!==4||!D.sum(...percentages).eq(100)) throw Error('Invalid payment allocation')
- return percentages.map((percent,i)=>{
- const part=i===3?gross:D.min(gross,new D(price).times(percent).div(100).toDecimalPlaces(2))
- gross=gross.sub(part)
- const applied=D.min(part,coupon),saved=D.min(part.sub(applied),rebate)
- coupon=coupon.sub(applied);rebate=rebate.sub(saved)
- const due=part.sub(applied).sub(saved)
- remaining=remaining.sub(due)
- return {percent,gross:money(part),credit:money(applied),discount:money(saved),due:money(due),remaining:money(remaining)}
- })
+export function allocate(price: number, credit: number, discount: number, percentages: number[]) {
+  let gross = new D(price),
+    remaining = gross.sub(credit).sub(discount),
+    coupon = new D(credit),
+    rebate = new D(discount)
+  if (remaining.lt(0) || percentages.length !== 4 || !D.sum(...percentages).eq(100))
+    throw Error('Invalid payment allocation')
+  return percentages.map((percent, i) => {
+    const part =
+      i === 3 ? gross : D.min(gross, new D(price).times(percent).div(100).toDecimalPlaces(2))
+    gross = gross.sub(part)
+    const applied = D.min(part, coupon),
+      saved = D.min(part.sub(applied), rebate)
+    coupon = coupon.sub(applied)
+    rebate = rebate.sub(saved)
+    const due = part.sub(applied).sub(saved)
+    remaining = remaining.sub(due)
+    return {
+      percent,
+      gross: money(part),
+      credit: money(applied),
+      discount: money(saved),
+      due: money(due),
+      remaining: money(remaining),
+    }
+  })
 }
 
-export function recurringQuote(p:Policy,tier:number,i:number,extra:number[]=[]) {
- const plan=p.plans[i],details=p.offer?.services[i][tier]
- const costs=details?.costs.map(x=>x??0)??[]
- const delivery=sum([...costs,...extra,money(new D(details?.hours??plan.hours).mul(plan.engineering))])
- const minimum=floorPrice(delivery,p.recurringMargin)
- const monthly=Math.max(minimum,(i?p.managed:p.hosted)[tier])
- return {delivery,minimum,monthly}
+export function recurringQuote(p: Policy, tier: number, i: number, extra: number[] = []) {
+  const plan = p.plans[i],
+    details = p.offer?.services[i][tier]
+  const costs = details?.costs.map((x) => x ?? 0) ?? []
+  const delivery = sum([
+    ...costs,
+    ...extra,
+    money(new D(details?.hours ?? plan.hours).mul(plan.engineering)),
+  ])
+  const minimum = floorPrice(delivery, p.recurringMargin)
+  const monthly = Math.max(minimum, (i ? p.managed : p.hosted)[tier])
+  return { delivery, minimum, monthly }
 }
 
+export function commercialPrice(base: number, size: number, difficulty: number) {
+  return money(new D(base).mul(size).mul(difficulty))
+}
 export function quote(raw: Estimate, p = defaults, version = 1) {
   const input = estimateSchema.parse(raw)
   const classification = classify(input.company, p, version)
@@ -244,7 +266,7 @@ export function quote(raw: Estimate, p = defaults, version = 1) {
     linePrices = labor(p.billing)
   const cost = sum([...lineCosts, ...input.expenses])
   const minimum = floorPrice(cost, p.developmentMargin)
-  const commercial = money(new D(sum(linePrices)).mul(size!).mul(complexityMultiplier))
+  const commercial = commercialPrice(sum(linePrices), size!, complexityMultiplier)
   const recommended = Math.max(commercial, minimum)
   const price = input.overridePrice ?? recommended
   const research = Math.max(
@@ -254,9 +276,9 @@ export function quote(raw: Estimate, p = defaults, version = 1) {
   const payable = money(new D(price).minus(input.credit).minus(input.discount))
   if (payable < 0) throw Error('Discount and credit exceed price')
   const profit = money(new D(payable).minus(cost))
-  const schedule=allocate(price,input.credit,input.discount,p.milestones)
-  const milestones=schedule.map(r=>r.due)
-  const recurring=p.plans.map((_,i)=>recurringQuote(p,tier,i,input.recurring[i]))
+  const schedule = allocate(price, input.credit, input.discount, p.milestones)
+  const milestones = schedule.map((r) => r.due)
+  const recurring = p.plans.map((_, i) => recurringQuote(p, tier, i, input.recurring[i]))
   return {
     schedule,
     input,
