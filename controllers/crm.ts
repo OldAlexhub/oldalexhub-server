@@ -1,3 +1,4 @@
+import {inquiryPricing} from '../routes/publicPricing'
 import type { RequestHandler } from 'express'
 import { z } from 'zod'
 import { inquiry, intake, pipeline, revenueLower, ranges, roles } from '../shared/forms'
@@ -20,10 +21,11 @@ import {
 import { mail } from '../services/mail'
 import { mailSettings } from '../services/resend'
 export const submitInquiry: RequestHandler = async (req, res) => {
-  const answers = inquiry.parse(req.body)
+  const pricing=await inquiryPricing(req)
+  const answers = {...inquiry.parse(req.body),...(pricing?{pricing}:{})}
   const { name, email, company, problem, phone } = answers
   const fingerprint = digest(
-    JSON.stringify(['inquiry', email, company.toLowerCase(), problem.toLowerCase()]),
+    JSON.stringify(['inquiry',email,company.toLowerCase(),problem.toLowerCase(),...(pricing?[pricing.reference]:[])]),
   )
   if (await Lead.exists({ fingerprint })) return res.status(202).json({ ok: true })
   const createdBy = 'inquiry'
@@ -60,7 +62,7 @@ export const submitInquiry: RequestHandler = async (req, res) => {
     mail(
       email,
       'Old Alex Hub | Consultation request received',
-      'Thank you for sharing your challenge. We will review your message and follow up by email to arrange a free 60-minute consultation.',
+      'Thank you for sharing your challenge. We will review your message and follow up by email to arrange a free consultation.',
       lead.id,
     ),
     mail(

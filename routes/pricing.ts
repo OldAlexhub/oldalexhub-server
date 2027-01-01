@@ -4,6 +4,7 @@ import { allow } from '../middleware/security'
 export const pricing = Router()
 pricing.use(allow('admin'))
 pricing.get('/pricing', controller.pricingWorkspace)
+pricing.post('/policy/preview',controller.previewPolicy)
 pricing.post('/policy', controller.createPolicy)
 pricing.post('/policy/:id/publish', controller.publishPolicy)
 pricing.get('/discovery/:org', controller.getDiscovery)

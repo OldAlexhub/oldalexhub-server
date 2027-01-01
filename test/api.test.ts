@@ -1,3 +1,4 @@
+import {reviewed} from './pricingFixture'
 import { beforeAll, afterAll, expect, it } from 'vitest'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import request from 'supertest'
@@ -133,7 +134,9 @@ it('preserves versions and approves a client-safe proposal with a single researc
       input: { ...values.input, reason: 'Approved for test' },
     }).expect(200)
   ).body
-  const policy = (await post('policy', { policy: { ...defaults, developmentMargin: 0.5 } })).body
+  const invalid=(await post('policy',{policy:defaults})).body
+  await post('policy/'+invalid._id+'/publish',{}).expect(422)
+  const policy = (await post('policy', { policy: { ...reviewed(), developmentMargin: 0.5 } })).body
   await post('policy/' + policy._id + '/publish', {}).expect(200)
   expect((await Scenario.findById(scenario._id))?.snapshot.minimum).toBe(10000)
   for (let n = 0; n < 2; n++) {
@@ -309,4 +312,26 @@ it('links one invited assessment to the qualified inquiry and sends two local me
 it('revokes sessions', async () => {
   await admin.post('/api/auth/logout').set('x-csrf-token', csrf).send({}).expect(200)
   await admin.get('/api/me').expect(401)
+})
+it('serves only customer fields and checks selections, versions, PDF and consent',async()=>{
+ const base='/api/public/pricing'
+ const {body:catalog}=await request(app).get(base).expect(200)
+ expect(catalog.preview).toBe(false)
+ const count=await Lead.countDocuments()
+ const choice={tier:1,investment:20000,version:catalog.version}
+ const {body:r}=await request(app).post(base+'/estimate').send(choice).expect(200)
+ expect(r.options[2].comparison[9].oah).toBe(55880)
+ expect(JSON.stringify([r,catalog])).not.toMatch(/private test|minimumPrice|deliveryCost|multiplier|profit|margin|override|difficultyWeights/i)
+ const pdf=await request(app).post(base+'/pdf').send(r.selection).expect(200)
+ expect(pdf.headers['content-disposition']).toContain(r.reference)
+ expect(pdf.body.toString('ascii',0,4)).toBe('%PDF')
+ expect(await Lead.countDocuments()).toBe(count)
+ for(const data of [{...choice,tier:6},{company:{employees:1}},{tier:1,company:{users:4}},{...choice,initial:1},{...choice,investment:0},{...choice,extraHours:-2}]){
+ await request(app).post(base+'/estimate').send(data).expect(400)
+ }
+ await request(app).post(base+'/pdf').send({...choice,version:1}).expect(409)
+ const details={...answers,email:'share@example.test',pricing:r.selection}
+ await request(app).post('/api/intake/inquiry').send(details).expect(400)
+ await request(app).post('/api/intake/inquiry').send({...details,sharePricing:true}).expect(202)
+ expect((await Lead.findOne({email:details.email}))?.inquiry.pricing.reference).toBe(r.reference)
 })

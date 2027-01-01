@@ -13,6 +13,7 @@ import { content, editorial } from './routes/content'
 import { portal } from './routes/portal'
 import { operations } from './routes/operations'
 import { pricing, publicProposal } from './routes/pricing'
+import {publicPricing} from './routes/publicPricing'
 import { crm, intakeRouter } from './routes/crm'
 export const app = express()
 app.disable('x-powered-by')
@@ -37,6 +38,7 @@ app.get('/api/health', (_req, res) => res.json({ database: mongoose.connection.r
 app.post('/api/comparison.pdf', rateLimit({ windowMs: 60000, limit: 15 }), async (req, res) =>
   res.type('pdf').send(await report(assumptions.parse(req.body))),
 )
+app.use('/api/public/pricing',publicPricing)
 app.use('/api/intake', intakeRouter)
 app.use('/api/auth', security)
 app.use('/api/proposal', publicProposal)

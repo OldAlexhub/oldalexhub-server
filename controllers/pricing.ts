@@ -1,3 +1,6 @@
+import { commercialLabels,extraLabels } from '../services/offering'
+import { prepare,prices,readiness,annual,table,extras } from '../services/pricingPolicy'
+import { calculate,creditCap,scheduleText } from '../services/publicPricing'
 import type { RequestHandler } from 'express'
 import { Scenario, Override, Research, Proposal, Version } from '../models/pricing'
 import { z } from 'zod'
@@ -26,9 +29,12 @@ export const pricingWorkspace: RequestHandler = async (_req, res) => {
     { status: { $in: ['Sent', 'Viewed', 'Approved'] }, expires: { $lte: new Date() } },
     { status: 'Expired' },
   )
+  const active=await current()
+  const versions=await Config.find().sort({ version: -1 }).limit(50)
   res.json({
-    active: await current(),
-    versions: await Config.find().sort({ version: -1 }).limit(50),
+    active,
+    prepared:prepare(active.policy),commercialLabels,extraLabels,
+    versions: versions.map(v=>({...v.toObject(),issues:v.state==='Draft'?readiness(v.policy):[],editable:prepare(v.policy)})),
     scenarios: await Scenario.find().sort({ createdAt: -1 }).limit(100),
     research: await Research.find().limit(200),
     proposals: await Proposal.find().select('-link').sort({ createdAt: -1 }).limit(100),
@@ -39,6 +45,15 @@ export const pricingWorkspace: RequestHandler = async (_req, res) => {
     expenses,
     monthly,
   })
+}
+export const previewPolicy:RequestHandler=async(req,res)=>{
+ const policy=policySchema.parse(req.body.policy)
+ if(!policy.offer)fail(422,'Prepare public pricing fields first.')
+ const active=await current()
+ const p=prepare(policy)
+ const selection=req.body.selection??{tier:1,solution:0}
+ const proposed=calculate(p,active.version,selection,true)
+ res.json({issues:readiness(p),active:prices(active.policy),rates:prices(p),proposed,previous:active.policy.offer&&active.policy.offer.solutions[selection.solution]?calculate(active.policy,active.version,selection):null})
 }
 export const createPolicy: RequestHandler = async (req, res) => {
   const policy = policySchema.parse(req.body.policy)
@@ -56,6 +71,9 @@ export const publishPolicy: RequestHandler = async (req, res) => {
   const effective = req.body.effective
     ? new Date(z.iso.datetime().parse(req.body.effective))
     : new Date()
+  const candidate=await Config.findOne({_id:id.parse(req.params.id),state:'Draft'}).orFail()
+  const issues=readiness(policySchema.parse(candidate.policy))
+  if(issues.length)fail(422,'Pricing not ready. '+issues.slice(0,3).join(' · '))
   const draft = await Config.findOneAndUpdate(
     { _id: id.parse(req.params.id), state: 'Draft' },
     { $set: { effective, state: 'Published', updatedBy: res.locals.user.id } },
@@ -117,7 +135,7 @@ export const estimate: RequestHandler = async (req, res) => {
   if (input.credit) {
     research = await Research.findOne({ _id: id.parse(req.body.research), org: org.id }).orFail()
     if (
-      input.credit > research.paid ||
+      input.credit > creditCap(config.policy,research.paid) ||
       Date.now() > research.paidOn.getTime() + config.policy.creditDays * day ||
       (await Proposal.exists({ credit: research.id }))
     )
@@ -155,10 +173,22 @@ function publicFinancials(s: any) {
     'Negotiated discount': usd(q.input.discount),
     'Research credit': usd(q.input.credit),
     Payable: usd(q.payable),
-    'Payment milestones': milestones.map((k, i) => k + '   ' + usd(q.milestones[i])).join('\n'),
+    'Payment milestones': q.schedule?scheduleText(q.schedule):milestones.map((k, i) => k + '   ' + usd(q.milestones[i])).join('\n'),
     'Defect warranty': p.warrantyDays + ' days',
   }
+  lines['Complete Independence']='No monthly OAH service charge. You manage hosting, maintenance, updates and backups. Operating costs remain your responsibility.'
+  if(p.offer){
+   const services=table(p,q.tier)
+   lines['Pricing version']=String(s.version)
+   for(const [k,v] of Object.entries(p.offer.terms))lines[commercialLabels[k as keyof typeof commercialLabels]]=String(v)
+   lines['Additional charges']=extras(p,q.tier).map(x=>[x.name,x.allowance,x.method,x.unit,x.trigger,x.handling,x.approval].join(' · ')).join('\n')
+   for(const [k,v] of Object.entries(services))if(!k.includes('OAH base'))lines['Service · '+k]=v.every(x=>x===v[0])?v[0]:v.map((val,i)=>(['Independent',...plans][i])+' · '+val).join(' / ')
+  }
   plans.forEach((label, i) => {
+    if(p.offer){
+     lines[label]=usd(q.recurring[i].monthly)+'/month · '+usd(annual(q.recurring[i].monthly))+'/year'
+     return
+    }
     const plan = p.plans[i]
     lines[label] =
       usd(q.recurring[i].monthly) +
@@ -313,7 +343,7 @@ export async function respond(p: any, raw: unknown, actor: string) {
     .object({
       status: z.enum(['Accepted', 'Declined']),
       name: note,
-      hosting: z.enum(plans),
+      hosting: z.enum(Object.hasOwn(p.content,'Complete Independence')?[...plans,'Complete Independence']:plans),
       reason: z.string().max(2000).optional(),
     })
     .parse(raw)
