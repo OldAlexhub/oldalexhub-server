@@ -4,6 +4,7 @@ export function document(title: string, lines: [string, string][]) {
   const doc = new PDFDocument({
     size: 'LETTER',
     margin: 54,
+    bufferPages: true,
     info: { Title: title, Author: 'Old Alex Hub, LLC' },
   })
   const chunks: Buffer[] = []
@@ -14,28 +15,47 @@ export function document(title: string, lines: [string, string][]) {
   })
   doc
     .rect(0, 0, 612, 105)
-    .fill('#07111f')
-    .fillColor('#85b7ff')
+    .fill('#0b213f')
+    .rect(0, 102, 612, 3)
+    .fill('#c4974e')
+    .fillColor('#f4cb86')
     .font('Helvetica-Bold')
     .fontSize(12)
     .text('OLD ALEX HUB   /   ORLANDO, FL', 54, 28)
     .fillColor('white')
-    .fontSize(24)
+    .font('Times-Roman')
+    .fontSize(25)
     .text(title, 54, 55)
   doc.y = 135
   for (const [k, v] of lines) {
-    if (doc.y > 655) doc.addPage()
+    const prominent = k === 'Payable' || k === 'Net savings'
+    doc.font('Helvetica').fontSize(prominent ? 14 : 11)
+    const height = doc.heightOfString(v, { width: 504, lineGap: 3 })
+    if (doc.y + Math.min(height, 190) + 35 > 720) doc.addPage()
+    if (prominent) doc.rect(54, doc.y, 3, 38).fill('#c4974e')
+    const x = prominent ? 66 : 54
     doc
       .font('Helvetica-Bold')
-      .fillColor('#225fea')
+      .fillColor('#29527c')
       .fontSize(11)
-      .text(k)
+      .text(k, x, doc.y)
       .moveDown(0.3)
-      .font('Helvetica')
+      .font(prominent ? 'Helvetica-Bold' : 'Helvetica')
       .fillColor('#14253e')
-      .fontSize(11)
+      .fontSize(prominent ? 14 : 11)
       .text(v, { lineGap: 3 })
       .moveDown(0.85)
+  }
+  const pages = doc.bufferedPageRange().count
+  for (let i = 0; i < pages; i++) {
+    doc.switchToPage(i)
+    doc.moveTo(54, 748).lineTo(558, 748).strokeColor('#ccd5de').stroke()
+    doc
+      .font('Helvetica')
+      .fontSize(9)
+      .fillColor('#42566b')
+      .text('Old Alex Hub, LLC     /     ' + title, 54, 758, { lineBreak: false })
+      .text(i + 1 + ' / ' + pages, 510, 758, { lineBreak: false })
   }
   doc.end()
   return result

@@ -78,6 +78,26 @@ test('discovery, admin pricing, client support and logout in an isolated databas
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
     await page.goto('/start')
     await page.getByLabel('Company name').fill('Local business')
+    await page.getByLabel('Industry').fill('Retail')
+    await page.getByLabel('Company size').fill('8')
+    await page.getByLabel('Full name').fill('Tester')
+    await page.getByLabel('Business email').fill('client@example.test')
+    await page.getByLabel('What’s slowing you down?').fill('Manual billing')
+    await page.getByRole('checkbox').check()
+    await click('Request a free consultation')
+    await expect(page.getByText('Thanks for reaching out.')).toBeVisible()
+    await login('admin')
+    await click('Leads')
+    await click('Local business')
+    await expect(page.getByText('Manual billing')).toBeVisible()
+    await page.locator('select[name=stage]').selectOption('Qualified')
+    await click('Save changes')
+    await click('Create discovery link')
+    const invitation = await page.getByLabel(/Private link for/).inputValue()
+    await click('Sign out')
+    await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+    await page.goto(invitation)
+    await page.getByLabel('Company name').fill('Local business')
     await page.getByLabel('Industry').selectOption('Retail')
     await page.getByLabel('Number of employees').fill('8')
     await page.getByLabel('Number of locations').fill('1')
@@ -92,7 +112,7 @@ test('discovery, admin pricing, client support and logout in an isolated databas
     await page.getByRole('checkbox').check()
     await click('Submit discovery')
     await expect(page.getByText('Discovery received')).toBeVisible()
-    const org = (await Lead.findOne({ createdBy: 'intake' }).orFail()).org
+    const org = (await Lead.findOne({ createdBy: 'inquiry' }).orFail()).org
     await User.create({
       email: 'client@example.test',
       name: 'Test client',

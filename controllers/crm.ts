@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express'
 import { z } from 'zod'
-import { intake, pipeline, revenueLower, ranges, roles } from '../shared/forms'
+import { inquiry, intake, pipeline, revenueLower, ranges, roles } from '../shared/forms'
 import { classify } from '../services/pricingEngine'
 import { digest, fail, id, token } from '../middleware/security'
 import {
@@ -19,13 +19,80 @@ import {
 } from '../models/index'
 import { mail } from '../services/mail'
 import { mailSettings } from '../services/resend'
+export const submitInquiry: RequestHandler = async (req, res) => {
+  const answers = inquiry.parse(req.body)
+  const { name, email, company, problem, phone } = answers
+  const fingerprint = digest(
+    JSON.stringify(['inquiry', email, company.toLowerCase(), problem.toLowerCase()]),
+  )
+  if (await Lead.exists({ fingerprint })) return res.status(202).json({ ok: true })
+  const createdBy = 'inquiry'
+  const lead = new Lead({
+    fingerprint,
+    name,
+    email,
+    company,
+    stage: 'New',
+    value: 0,
+    createdBy,
+    inquiry: answers,
+    history: [{ stage: 'New', at: new Date() }],
+  })
+  const org = new Organization({ name: company, createdBy })
+  const contact = new Contact({ org: org.id, name, email, phone, createdBy })
+  lead.org = org.id
+  try {
+    await lead.save()
+    await org.save()
+    await contact.save()
+    await audit(createdBy, 'Consultation requested', lead.id)
+  } catch (error) {
+    await Promise.all([
+      Lead.deleteOne({ _id: lead.id }),
+      Organization.deleteOne({ _id: org.id }),
+      Contact.deleteOne({ _id: contact.id }),
+    ])
+    if ((error as { code?: number }).code === 11000 && (await Lead.exists({ fingerprint })))
+      return res.status(202).json({ ok: true })
+    throw error
+  }
+  await Promise.all([
+    mail(
+      email,
+      'Old Alex Hub | Consultation request received',
+      'Thank you for sharing your challenge. We will review your message and follow up by email to arrange a free 60-minute consultation.',
+      lead.id,
+    ),
+    mail(
+      process.env.INTERNAL_EMAIL || 'staff@oah.test',
+      'New consultation request',
+      'Review lead ' + lead.id + ' in your Old Alex Hub dashboard.',
+      lead.id,
+    ),
+  ])
+  res.status(202).json({ ok: true })
+}
+
+const eligible = { stage: { $in: ['Qualified', 'Discovery Scheduled'] }, archived: { $ne: true } }
+export const inviteDiscovery: RequestHandler = async (req, res) => {
+  const key = token()
+  const lead = id.parse(req.params.id)
+  if (await Discovery.exists({ lead })) fail(409, 'Discovery already completed.')
+  await Lead.findOneAndUpdate(
+    { _id: lead, ...eligible },
+    { discoveryKey: digest(key), discoveryExpiry: new Date(Date.now() + 7 * 86400000) },
+  ).orFail()
+  await audit(res.locals.user.id, 'Discovery invitation created', lead)
+  res.json({ key })
+}
 export const submitDiscovery: RequestHandler = async (req, res) => {
   const answers: any = intake.parse(req.body)
   const { company, email, name, phone, title, employees, users, locations, revenue } = answers
   const fingerprint = digest(
     JSON.stringify([email, company.toLowerCase(), answers.problem.toLowerCase()]),
   )
-  if (!(await Lead.exists({ fingerprint }))) {
+  const invited = req.body.invitation !== undefined
+  if (invited || !(await Lead.exists({ fingerprint }))) {
     const config = await current()
     const classification = classify(
       {
@@ -37,6 +104,48 @@ export const submitDiscovery: RequestHandler = async (req, res) => {
       config.policy,
       config.version,
     )
+    if (invited) {
+      const key = digest(
+        z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .parse(req.body.invitation),
+      )
+      const existing = await Lead.findOne({
+        ...eligible,
+        discoveryKey: key,
+        discoveryExpiry: { $gt: new Date() },
+        email,
+      })
+      if (!existing) fail(400, 'Check your business email or request a new discovery link.')
+      await Discovery.create({
+        org: existing.org,
+        lead: existing.id,
+        answers,
+        classification,
+        createdBy: 'intake',
+      })
+      await Lead.updateOne(
+        { _id: existing.id },
+        { $unset: { discoveryKey: 1, discoveryExpiry: 1 }, $set: { hasDiscovery: true } },
+      )
+      await audit('intake', 'Discovery submitted', existing.id)
+      await Promise.all([
+        mail(
+          email,
+          'Old Alex Hub | Discovery received',
+          'Thank you. Your discovery answers are now with our team.',
+          existing.id,
+        ),
+        mail(
+          process.env.INTERNAL_EMAIL || 'staff@oah.test',
+          'Discovery received',
+          'Review lead ' + existing.id + ' in the admin workspace.',
+          existing.id,
+        ),
+      ])
+      return res.status(202).json({ ok: true })
+    }
     const lead = await Lead.create({
       fingerprint,
       company,
@@ -103,7 +212,9 @@ export const overview: RequestHandler = async (req, res) => {
     ...(query
       ? { $or: ['company', 'name', 'email', 'tags'].map((key) => ({ [key]: search })) }
       : {}),
-    ...(req.query.discovery === '1' ? { createdBy: 'intake' } : {}),
+    ...(req.query.discovery === '1'
+      ? { $and: [{ $or: [{ createdBy: 'intake' }, { hasDiscovery: true }] }] }
+      : {}),
     archived: { $ne: true },
     createdAt: {
       $gte: since ? new Date(since) : new Date(0),

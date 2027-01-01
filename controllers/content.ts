@@ -9,6 +9,8 @@ const post = z.object({ title: copy, summary: copy, body: copy })
 const settings = z.object(
   Object.fromEntries(
     [
+      'solutions',
+      'work',
       'industries',
       'process',
       'ownership',

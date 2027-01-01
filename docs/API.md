@@ -10,7 +10,8 @@ POST `/auth/login` with username (or email) and secret. Only accounts enrolled i
 
 - GET `/health` returns database readiness. GET `/content` returns published material.
 - POST `/comparison.pdf` accepts the assumptions in `shared/comparison.ts` and returns PDF bytes.
-- POST `/intake` accepts the five groups of fields in `shared/forms.ts`. Numeric intake answers use strings. Consent must be true. An identical email, company and problem combination is acknowledged without creating a second lead.
+- POST `/intake/inquiry` creates a lead, organization and contact. Send name, company, email, industry, employees (a positive integer string), problem, optional phone and consent set to true. Identical submissions are acknowledged once. The requester and internal inbox receive separate messages through the configured mail transport.
+- POST `/intake` accepts the five groups of fields in `shared/forms.ts`. With an `invitation` key and the original email, the assessment attaches to the existing lead and organization. Without a key, the standalone form retains the original behavior. Numeric intake answers use strings. Consent must be true. An identical email, company and problem combination is acknowledged without creating a second lead.
 - POST `/proposal` with link reads a valid bearer link. Include decision with status, name, hosting and optional reason to respond. The browser transports tokens in fragments so server access logs omit them.
 
 ## Staff and administrator
@@ -24,6 +25,7 @@ Use the `/admin` prefix for this section.
 | POST /organizations | Create from name |
 | POST /contacts or PATCH /contacts/:id | Save name, email, phone and title for an existing org |
 | POST /leads | Record an internal lead with name, email and either org or company. Accepts phone, title, value, stage, followUp and note. No email is sent |
+| POST /leads/:id/discovery | Create a single-use key for a Qualified or Discovery Scheduled lead. It expires in seven days. A replacement invalidates the previous key. Share the resulting /discovery#invite=… link privately |
 | GET or PATCH /leads/:id | Read discovery and activity or update stage, value, assigned, followUp, tags, kind and note |
 | GET or POST /records/:type | List by org and page or save a record. Include id and revision on edits. See shared operations schema |
 | POST /records/:type/:id/archive | Administrator archival |

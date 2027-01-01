@@ -9,6 +9,10 @@ export const Lead = model(
   'Leads',
   {
     fingerprint: unique,
+    inquiry: Object,
+    hasDiscovery: Boolean,
+    discoveryKey: { type: String, select: false, index: true },
+    discoveryExpiry: Date,
     name: String,
     email: String,
     company: String,

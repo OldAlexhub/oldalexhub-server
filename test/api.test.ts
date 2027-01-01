@@ -269,6 +269,43 @@ it('only requests a code for enrolled accounts and waits to create a session', a
     .expect(200)
   await agent.get('/api/me').expect(200)
 })
+it('links one invited assessment to the qualified inquiry and sends two local messages per step', async () => {
+  const input = {
+    company: 'Sample',
+    name: 'Chris',
+    industry: 'Delivery',
+    employees: '12',
+    problem: 'Rekeying orders',
+    email: 'inquiry@example.test',
+    consent: true,
+  }
+  const url = '/api/intake/inquiry'
+  await request(app)
+    .post(url)
+    .send({ ...input, consent: false })
+    .expect(400)
+  for (let i = 0; i < 2; i++) await request(app).post(url).send(input).expect(202)
+  const lead = await Lead.findOne({ email: input.email }).orFail()
+  expect(await Notification.countDocuments({ lead: lead.id, status: 'Local' })).toBe(2)
+  const invite = () =>
+    admin
+      .post('/api/admin/leads/' + lead.id + '/discovery')
+      .set('x-csrf-token', csrf)
+      .send({})
+  await invite().expect(404)
+  await Lead.updateOne({ _id: lead.id }, { stage: 'Qualified' })
+  const invitation = (await invite().expect(200)).body.key
+  const submit = (email: string) =>
+    request(app)
+      .post('/api/intake')
+      .send({ ...answers, ...input, invitation, email })
+  await submit('wrong@example.test').expect(400)
+  await submit(input.email).expect(202)
+  await submit(input.email).expect(400)
+  expect(await Lead.countDocuments({ email: input.email })).toBe(1)
+  expect(await Discovery.countDocuments({ org: lead.org, lead: lead.id })).toBe(1)
+  expect(await Notification.countDocuments({ lead: lead.id, status: 'Local' })).toBe(4)
+})
 it('revokes sessions', async () => {
   await admin.post('/api/auth/logout').set('x-csrf-token', csrf).send({}).expect(200)
   await admin.get('/api/me').expect(401)
