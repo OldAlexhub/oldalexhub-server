@@ -1,0 +1,52 @@
+# HTTP API
+
+Use the same origin with base path `/api`. JSON requests require Content-Type application/json. Files use application/pdf. Errors return an error string. Invalid input generally returns 400, missing authentication 401, denied access 403, unavailable records 404, duplicate records 409 and policy checks 422. Rate limits return 429.
+
+## Session
+
+POST `/auth/login` with email, secret and optional code. Keep the HTTP-only session cookie. GET `/me` returns identity, role, organization and csrf. Include the latter as X-CSRF-Token on authenticated writes. POST `/auth/logout` with an empty object revokes this session. POST `/auth/forgot` with email generates a one-use 30-minute token for an existing account. POST `/auth/reset` with key and secret invalidates existing sessions. Browser origins must match SITE_URL.
+
+## Public
+
+- GET `/health` returns database readiness. GET `/content` returns published material.
+- POST `/comparison.pdf` accepts the assumptions in `shared/comparison.ts` and returns PDF bytes.
+- POST `/intake` accepts the five groups of fields in `shared/forms.ts`. Numeric intake answers use strings. Consent must be true. An identical email, company and problem combination is acknowledged without creating a second lead.
+- POST `/proposal` with link reads a valid bearer link. Include decision with status, name, hosting and optional reason to respond. The browser transports tokens in fragments so server access logs omit them.
+
+## Staff and administrator
+
+Use the `/admin` prefix for this section.
+
+| Method and path | Purpose |
+| --- | --- |
+| GET /overview | Leads, organizations, contacts, users and counts. Optional since, until and page. Dates are UTC YYYY-MM-DD |
+| GET /metrics | Operational aggregates and project comparisons. Optional since and until |
+| POST /organizations | Create from name |
+| GET or PATCH /leads/:id | Read discovery and activity or update stage, value, assigned, followUp, tags, kind and note |
+| GET or POST /records/:type | List by org and page or save a record. Include id and revision on edits. See shared operations schema |
+| POST /records/:type/:id/archive | Administrator archival |
+| GET or POST /files | List by org or upload a private PDF up to 5 MB with query parameters org, kind, name and optional lead |
+| POST /files/:id | Administrator approval with shared boolean |
+
+Download authorized files using GET `/files/:id` without the admin prefix. CRM attachments remain private.
+
+## Administrator only
+
+These endpoints use the `/admin` prefix.
+
+| Route | Action |
+| --- | --- |
+| POST /users, POST /users/:id/revoke | Provision role and organization, or set disabled and revoke sessions |
+| GET /roles, GET /audit | Role definitions and latest 200 audit records |
+| GET /pricing, GET /discovery/:org | Private policies, scenarios, proposals, research and discovery import |
+| POST /policy, POST /policy/:id/publish | Validate a draft, then approve with optional ISO effective timestamp |
+| POST /estimate | Send input for simulation. Include save, version, name, org and scope to persist. Exceptions also require approve and input.reason |
+| POST /research, PATCH /research/:id | Record a paid engagement or update progress and sharing |
+| POST /proposals | Scenario ID and ordered fields as defined in shared proposal schema. Revisions require previous ID and revision |
+| GET /proposals/:id/pdf, GET /proposals/:id/history | Render or inspect historical snapshots |
+| POST /proposals/:id/status | Advance status using current revision. Sending requires recipient |
+| GET or POST /content/:type | List editorial entries or save slug, draft, action and reviewed flag |
+
+## Client only
+
+GET `/portal` reads the session organization. POST `/portal/tickets` accepts type, name and description. POST `/portal/proposals/:id` accepts revision and decision fields. GET `/portal/proposals/:id/pdf` downloads a proposal. Clients cannot select another organization in these requests.

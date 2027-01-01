@@ -1,0 +1,260 @@
+import { beforeAll, afterAll, expect, it } from 'vitest'
+import { MongoMemoryServer } from 'mongodb-memory-server-core'
+import request from 'supertest'
+import mongoose from 'mongoose'
+import { app } from '../app'
+import { initialize, User, Lead, Discovery, Notification } from '../models/index'
+import { hashPassword } from '../middleware/security'
+import { blank, defaults } from '../services/pricingEngine'
+import { sections } from '../shared/proposal'
+import { Scenario, Proposal } from '../models/pricing'
+import { digest, token } from '../middleware/security'
+import { sample } from '../shared/comparison'
+import { syncAdministrator } from '../services/administrator'
+let db: MongoMemoryServer
+const admin = request.agent(app),
+  client = request.agent(app)
+let csrf = '',
+  org = '',
+  other = ''
+const secret = 'local-only-random-' + crypto.randomUUID()
+const answers = {
+  company: 'Test',
+  industry: 'Retail',
+  employees: '10',
+  locations: '1',
+  country: 'US',
+  problem: 'Testing',
+  outcome: 'Less time',
+  name: 'Test',
+  email: 'test@example.test',
+  consent: true,
+  method: 'Email',
+}
+beforeAll(async () => {
+  db = await MongoMemoryServer.create({ binary: { version: '8.0.16' } })
+  await mongoose.connect(db.getUri())
+  await initialize()
+  const password = await hashPassword(secret)
+  org = new mongoose.Types.ObjectId().toString()
+  other = new mongoose.Types.ObjectId().toString()
+  for (const [role, a] of [
+    ['admin', admin],
+    ['client', client],
+  ] as const) {
+    const email = role + '@example.test'
+    await User.create({ email, role, password, org: role === 'admin' ? undefined : org })
+    await a.post('/api/auth/login').send({ email, secret }).expect(200)
+  }
+  csrf = (await admin.get('/api/me')).body.csrf
+}, 120000)
+afterAll(async () => {
+  await mongoose.disconnect()
+  await db.stop()
+})
+it('blocks unauthenticated, cross-role, cross-site and missing CSRF access', async () => {
+  await request(app).get('/api/admin/overview').expect(401)
+  await client.get('/api/admin/overview').expect(403)
+  await admin.post('/api/admin/organizations').send({ name: 'a' }).expect(403)
+  await admin
+    .post('/api/admin/organizations')
+    .set('origin', 'https://untrusted.test')
+    .set('x-csrf-token', csrf)
+    .send({ name: 'a' })
+    .expect(403)
+})
+it('validates intake and creates one classified lead, contact and two local notifications', async () => {
+  await request(app)
+    .post('/api/intake')
+    .send({ ...answers, consent: false })
+    .expect(400)
+  for (let i = 0; i < 2; i++) await request(app).post('/api/intake').send(answers).expect(202)
+  expect(await Lead.countDocuments()).toBe(1)
+  expect(await Notification.countDocuments({ status: 'Local' })).toBe(2)
+  expect((await Discovery.findOne())?.classification.score).toBe(1)
+  const overview = await admin.get('/api/admin/overview').expect(200)
+  expect(overview.body.contacts).toHaveLength(1)
+  const path = '/api/admin/leads/' + overview.body.leads[0]._id
+  await admin
+    .patch(path)
+    .set('x-csrf-token', csrf)
+    .send({
+      stage: 'Qualified',
+      note: 'Review requested',
+      kind: 'Call',
+      assigned: '',
+      tags: '',
+      followUp: '',
+      value: 100,
+    })
+    .expect(200)
+  expect((await admin.get(path)).body.activity[0].kind).toBe('Call')
+})
+it('serves a comparison PDF', async () => {
+  const r = await request(app).post('/api/comparison.pdf').send(sample).expect(200)
+  expect(r.body.toString('ascii', 0, 4)).toBe('%PDF')
+})
+it('preserves versions and approves a client-safe proposal with a single research credit', async () => {
+  const post = (path: string, body: object) =>
+    admin
+      .post('/api/admin/' + path)
+      .set('x-csrf-token', csrf)
+      .send(body)
+  const org = (await post('organizations', { name: 'Test org' })).body._id
+  const research = (
+    await post('research', {
+      org,
+      name: 'Study',
+      progress: 'Complete',
+      paid: 100,
+      paidOn: new Date().toISOString().slice(0, 10),
+      shared: true,
+    })
+  ).body._id
+  const values = {
+    org,
+    research,
+    save: true,
+    name: 'Baseline',
+    scope: 'Scheduling',
+    input: {
+      ...blank,
+      company: { employees: 10, users: 2 },
+      credit: 100,
+      hours: [100, ...blank.hours.slice(1)],
+    },
+  }
+  await post('estimate', values).expect(422)
+  const scenario = (
+    await post('estimate', {
+      ...values,
+      approve: true,
+      input: { ...values.input, reason: 'Approved for test' },
+    }).expect(200)
+  ).body
+  const policy = (await post('policy', { policy: { ...defaults, developmentMargin: 0.5 } })).body
+  await post('policy/' + policy._id + '/publish', {}).expect(200)
+  expect((await Scenario.findById(scenario._id))?.snapshot.minimum).toBe(10000)
+  for (let n = 0; n < 2; n++) {
+    const p = (await post('proposals', { scenario: scenario._id, fields: sections }).expect(200))
+      .body
+    const path = 'proposals/' + p.id
+    await admin.get('/api/admin/' + path + '/pdf').expect(200)
+    for (const status of ['Internal review', 'Approved', 'Sent'])
+      await post(path + '/status', { status, revision: 1, recipient: answers.email }).expect(200)
+    const link = token()
+    await Proposal.findByIdAndUpdate(p.id, { link: digest(link) })
+    const view = await request(app).post('/api/proposal').send({ link }).expect(200)
+    expect(JSON.stringify(view.body)).not.toMatch(/minimum|profit|margin|snapshot/i)
+    await request(app)
+      .post('/api/proposal')
+      .send({ link, decision: { status: 'Accepted', name: 'Alex', hosting: 'Fully managed' } })
+      .expect(n === 0 ? 200 : 409)
+  }
+})
+it('computes open invoice balance from payment records and validates project links', async () => {
+  const post = (type: string, v: object) =>
+    admin
+      .post('/api/admin/records/' + type)
+      .set('x-csrf-token', csrf)
+      .send({ name: type, internal: 'private', description: 'public', shared: true, ...v })
+  await (
+    await import('../models/index')
+  ).Organization.create([
+    { _id: org, name: 'My org' },
+    { _id: other, name: 'Other' },
+  ])
+  const r = await post('Projects', {
+    org,
+    status: 'Active',
+    progress: 20,
+    price: 700,
+    start: '',
+    finish: '',
+    satisfaction: 0,
+    scenario: '',
+  }).expect(200)
+  const invoice = { org, project: r.body._id, amount: 50, due: '' }
+  await post('Invoices', { ...invoice, org: other }).expect(404)
+  const bill = await post('Invoices', invoice).expect(200)
+  await post('Payments', { org, invoice: bill.body._id, amount: 20, received: '' }).expect(200)
+  const m = await admin.get('/api/admin/metrics').expect(200)
+  expect(m.body.stats['Outstanding invoices ($)']).toBe(30)
+})
+it('isolates tickets, private fields and documents between organizations', async () => {
+  const token = (await client.get('/api/me')).body.csrf
+  await client
+    .post('/api/portal/tickets')
+    .set('x-csrf-token', token)
+    .send({ org: other, name: 'Ticket', description: 'Request', type: 'Support' })
+    .expect(200)
+  const p = (await client.get('/api/portal').expect(200)).body
+  expect(p.groups['Support Tickets']).toHaveLength(1)
+  expect(p.groups.Invoices[0].balance).toBe(30)
+  expect(JSON.stringify(p)).not.toMatch(/internal|private|price|cost|margin/i)
+  const pdf = (await request(app).post('/api/comparison.pdf').send(sample)).body
+  for (const company of [other, org]) {
+    const url = '/api/admin/files?org=' + company + '&name=Report&kind=Report'
+    await admin
+      .post(url)
+      .set('x-csrf-token', csrf)
+      .type('application/pdf')
+      .send(Buffer.from('bad'))
+      .expect(400)
+    const f = (
+      await admin.post(url).set('x-csrf-token', csrf).type('application/pdf').send(pdf).expect(200)
+    ).body
+    await client.get('/api/files/' + f.id).expect(404)
+    await admin
+      .post('/api/admin/files/' + f.id)
+      .set('x-csrf-token', csrf)
+      .send({ shared: true })
+      .expect(200)
+    await client.get('/api/files/' + f.id).expect(company === org ? 200 : 404)
+  }
+  expect((await client.get('/api/portal')).body.files).toHaveLength(1)
+})
+it('keeps drafts private and gates legal publication', async () => {
+  const post = (action: string) =>
+    admin
+      .post('/api/admin/content/pages')
+      .set('x-csrf-token', csrf)
+      .send({ slug: 'privacy', draft: { lines: ['Privacy', 'Details', 'Policy'] }, action })
+  await post('Draft').expect(200)
+  expect((await request(app).get('/api/content')).body.pages.privacy).toBeUndefined()
+  await post('Publish').expect(422)
+})
+it('prevents reusing reset links and revokes the previous session', async () => {
+  const account = await User.findOne({ role: 'client' }).orFail()
+  const key = token()
+  await User.findByIdAndUpdate(account.id, {
+    reset: digest(key),
+    resetUntil: new Date(Date.now() + 60000),
+  })
+  const data = { secret: crypto.randomUUID(), key }
+  await request(app).post('/api/auth/reset').send(data).expect(200)
+  await request(app).post('/api/auth/reset').send(data).expect(400)
+  await client.get('/api/portal').expect(401)
+})
+it('syncs the environment administrator and revokes sessions on password changes', async () => {
+  const env = { ADMIN_USERNAME: 'local-manager', ADMIN_PASSWORD: crypto.randomUUID() }
+  const account = request.agent(app)
+  const signIn = (secret: string) =>
+    account.post('/api/auth/login').send({ username: env.ADMIN_USERNAME, secret })
+  await syncAdministrator(env)
+  await signIn('wrong').expect(401)
+  await signIn(env.ADMIN_PASSWORD).expect(200)
+  expect((await account.get('/api/me').expect(200)).body.role).toBe('admin')
+  await syncAdministrator({ ...env, ADMIN_PASSWORD: crypto.randomUUID() })
+  await account.get('/api/me').expect(401)
+  await signIn(env.ADMIN_PASSWORD).expect(401)
+  await syncAdministrator({})
+  expect(await User.countDocuments({ environmentAdmin: true, password: { $exists: true } })).toBe(0)
+  await expect(
+    syncAdministrator({ ...env, NODE_ENV: 'production', ADMIN_PASSWORD: 'short' }),
+  ).rejects.toThrow('14 characters')
+}, 15000)
+it('revokes sessions', async () => {
+  await admin.post('/api/auth/logout').set('x-csrf-token', csrf).send({}).expect(200)
+  await admin.get('/api/me').expect(401)
+})

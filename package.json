@@ -1,0 +1,63 @@
+{
+  "name": "old-alex-hub-server",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "concurrently -k \"npm run db:local\" \"npm run dev:api\"",
+    "dev:api": "tsx watch server.ts",
+    "start": "tsx server.ts",
+    "db:local": "tsx scripts/db.ts",
+    "db:init": "tsx scripts/init.ts",
+    "admin": "tsx scripts/admin.ts",
+    "seed": "tsx scripts/seed.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck",
+    "lint": "eslint .",
+    "test": "vitest run --exclude \"**/*.spec.ts\"",
+    "e2e": "playwright test --config test/playwright.config.ts",
+    "format": "prettier --write app.ts server.ts controllers routes middleware scripts services db models shared test"
+  },
+  "dependencies": {
+    "cookie-parser": "1.4.7",
+    "cors": "2.8.6",
+    "decimal.js": "10.6.0",
+    "dotenv": "18.0.10",
+    "express": "5.3.0",
+    "express-rate-limit": "8.7.6",
+    "helmet": "9.0.0",
+    "mongoose": "9.14.2",
+    "nodemailer": "11.4.1",
+    "otpauth": "9.6.0",
+    "pdfkit": "0.21.0",
+    "tsx": "4.23.18",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/cookie-parser": "1.4.10",
+    "@types/cors": "2.8.19",
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.5",
+    "@types/nodemailer": "8.0.2",
+    "@types/pdfkit": "0.17.7",
+    "@types/supertest": "7.2.1",
+    "concurrently": "10.1.0",
+    "eslint": "9.39.5",
+    "mongodb-memory-server-core": "12.1.0",
+    "prettier": "3.10.3",
+    "supertest": "7.3.2",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.79.0",
+    "vitest": "5.1.2"
+  },
+  "prettier": {
+    "printWidth": 100,
+    "semi": false,
+    "singleQuote": true,
+    "trailingComma": "all"
+  }
+}
